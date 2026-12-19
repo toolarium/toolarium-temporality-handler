@@ -78,9 +78,7 @@ public final class TemporalityHandlerImpl implements ITemporalityHandler {
         if (record.getValidTill() == null) {
             throw new IllegalArgumentException("validTill must not be null");
         }
-        if (!record.getValidTill().equals(Instant.MAX) && !record.getValidFrom().isBefore(record.getValidTill())) {
-            throw new IllegalArgumentException("validFrom must be before validTill");
-        }
+        // cap validTill first, then check the interval: a validFrom at or after maxValidTill is always rejected
         final Instant localMax = maxValidTill;
         final R effectiveRecord;
         if (record.getValidTill().isAfter(localMax)) {
@@ -89,6 +87,9 @@ public final class TemporalityHandlerImpl implements ITemporalityHandler {
             effectiveRecord = cloned;
         } else {
             effectiveRecord = record;
+        }
+        if (!effectiveRecord.getValidFrom().isBefore(effectiveRecord.getValidTill())) {
+            throw new IllegalArgumentException("validFrom must be before validTill");
         }
         if (log.isDebugEnabled()) {
             log.debug("Write temporality record: {}", toString(effectiveRecord));

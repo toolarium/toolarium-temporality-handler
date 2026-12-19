@@ -6,6 +6,7 @@
 package com.github.toolarium.temporality.handler;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -683,6 +684,38 @@ public class TemporalityHandlerTest {
         MyRecord zero = new MyRecord(KEY, VALUE, referenceTimestamp, referenceTimestamp);
         assertThrows(IllegalArgumentException.class, () ->
             TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporlityRecord(zero, daoService));
+    }
+
+
+    /**
+     * A validFrom at or after maxValidTill with validTill Instant.MAX throws IllegalArgumentException: after capping
+     * validTill to maxValidTill the interval is empty or reversed.
+     */
+    @Test
+    public void writeRecordWithValidFromAtOrAfterMaxAndInstantMaxThrows() {
+        IDAOService<MyRecord> daoService = new MyRecordDAO();
+        Instant max = DateTimeFormatter.ISO_DATE_TIME.parse("9999-12-31T12:00:00Z", Instant::from);
+        MyRecord atMax = new MyRecord(KEY, VALUE, max, Instant.MAX);
+        assertThrows(IllegalArgumentException.class, () ->
+            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporlityRecord(atMax, daoService));
+        MyRecord afterMax = new MyRecord(KEY, VALUE, max.plusSeconds(1), Instant.MAX);
+        assertThrows(IllegalArgumentException.class, () ->
+            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporlityRecord(afterMax, daoService));
+        assertNull(((MyRecordDAO)daoService).getData().get(KEY));
+    }
+
+
+    /**
+     * A validFrom after maxValidTill with a validTill after it throws IllegalArgumentException: after capping
+     * validTill to maxValidTill the interval is reversed.
+     */
+    @Test
+    public void writeRecordWithValidFromAndValidTillAfterMaxThrows() {
+        IDAOService<MyRecord> daoService = new MyRecordDAO();
+        Instant max = DateTimeFormatter.ISO_DATE_TIME.parse("9999-12-31T12:00:00Z", Instant::from);
+        MyRecord record = new MyRecord(KEY, VALUE, max.plusSeconds(1), max.plusSeconds(2));
+        assertThrows(IllegalArgumentException.class, () ->
+            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporlityRecord(record, daoService));
     }
 
 
