@@ -13,7 +13,7 @@ import com.github.toolarium.temporality.handler.impl.normalizer.TemporalityNorma
  */
 public final class TemporalityHandlerFactory {
     private final TemporalityHandlerImpl handler = new TemporalityHandlerImpl();
-    private final ITemporalityNormalizer normalizer = new TemporalityNormalizerImpl();
+    private final ITemporalityNormalizer normalizer = new TemporalityNormalizerImpl(handler::getMaxValidTill);
 
     private static final class Holder {
         static final TemporalityHandlerFactory INSTANCE = new TemporalityHandlerFactory();

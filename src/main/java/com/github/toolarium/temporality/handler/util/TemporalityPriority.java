@@ -8,6 +8,7 @@ package com.github.toolarium.temporality.handler.util;
 import com.github.toolarium.temporality.handler.ITemporalityRecord;
 import java.time.Instant;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Map;
@@ -81,7 +82,8 @@ public final class TemporalityPriority {
                 });
             }
         }
-        Comparator<G> byStart = Comparator.comparing((G g) -> Optional.ofNullable(currentStart.get(g)),
+        Map<G, Instant> currentStartView = Collections.unmodifiableMap(currentStart);
+        Comparator<G> byStart = Comparator.comparing((G g) -> Optional.ofNullable(currentStartView.get(g)),
             (a, b) -> {
                 if (a.isPresent() && b.isPresent()) {
                     return b.get().compareTo(a.get());

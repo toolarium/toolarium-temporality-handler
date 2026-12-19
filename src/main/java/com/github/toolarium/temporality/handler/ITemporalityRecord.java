@@ -12,6 +12,12 @@ import java.time.Instant;
 /**
  * Defines a temporality record.
  *
+ * <p><b>equals contract:</b> {@link Object#equals(Object)} must compare the data key, the primary key,
+ * {@code validFrom}, {@code validTill} and all payload fields. The temporality handler uses {@code equals}
+ * to detect an identical, already stored record and skips the write in that case. An {@code equals} that
+ * compares only the primary key (a common JPA pattern) makes changed records look identical, and their
+ * writes are silently skipped. {@link Object#hashCode()} must be consistent with {@code equals}.</p>
+ *
  * @param <R> the generic record type.
  * @param <P> the generic primary type.
  * @param <D> the generic data key type.

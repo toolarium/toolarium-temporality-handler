@@ -123,14 +123,14 @@ IDAOService<ConfigRecord> dao = new ConfigRecordDAO();
 ITemporalityHandler handler = TemporalityHandlerFactory.getInstance().getTemporalityHandler();
 
 // First version: valid from 2024-01-01 until forever
-handler.writeTemporlityRecord(
+handler.writeTemporalityRecord(
     new ConfigRecord("smtpHost", "mail.example.com",
                      Instant.parse("2024-01-01T00:00:00Z"), Instant.MAX),
     dao);
 
 // New version: valid from 2025-06-01 until forever
 // → existing record is automatically terminated at 2025-06-01
-handler.writeTemporlityRecord(
+handler.writeTemporalityRecord(
     new ConfigRecord("smtpHost", "relay.example.com",
                      Instant.parse("2025-06-01T00:00:00Z"), Instant.MAX),
     dao);
@@ -205,7 +205,7 @@ ITemporalityHandler handler = TemporalityHandlerFactory.getInstance().getTempora
 **Entry point:**
 
 ```java
-int written = handler.writeTemporlityRecord(record, daoService);
+int written = handler.writeTemporalityRecord(record, daoService);
 ```
 
 Throws `IllegalArgumentException` if `record`, `daoService`, `validFrom`, or `validTill` is `null`,
@@ -231,13 +231,18 @@ for incoming records and for records returned by `IDAOService.search()`. The def
 `9999-12-31T12:00:00Z`. Call `setMaxValidTill` once at application startup, before concurrent
 writes begin.
 
+> **Warning:** `setMaxValidTill` can be called at any time, but lowering the maximum is destructive.
+> On the next write of each data key, stored records whose `validFrom` is at or after the new maximum
+> are **deleted**, and records whose `validTill` is after it are **capped** to it. This cannot be
+> undone by raising the maximum again. Choose the value once and keep it stable.
+
 ---
 
 ## Normalizer
 
 The normalizer resolves a set of already-persisted records for **one data key** whose validity
 intervals may overlap into a clean, gap-free timeline. It is the complement to
-`writeTemporlityRecord` — instead of ingesting one new record it reconciles an entire set of
+`writeTemporalityRecord` — instead of ingesting one new record it reconciles an entire set of
 existing records that were written without temporal consistency checks (e.g. bulk imports, data
 migrations, or merges from multiple sources).
 
@@ -340,7 +345,7 @@ The diagram notation is: time flows left → right. Each row shows the **before*
 ```
 
 New record is equal to the stored record (same data key, same primary key, same interval, same
-data). Nothing is written. `writeTemporlityRecord` returns `0`.
+data). Nothing is written. `writeTemporalityRecord` returns `0`.
 
 ---
 
@@ -455,25 +460,25 @@ Instant t2 = Instant.parse("2025-01-01T00:00:00Z");
 Instant t3 = Instant.parse("2026-01-01T00:00:00Z");
 
 // Step 1: create initial record [t1, MAX)
-handler.writeTemporlityRecord(new ConfigRecord("host", "alpha", t1, Instant.MAX), dao);
+handler.writeTemporalityRecord(new ConfigRecord("host", "alpha", t1, Instant.MAX), dao);
 // Storage: alpha [t1, MAX)
 
 // Step 2: write a record that starts inside → Case D
 // alpha is truncated; beta is appended
-handler.writeTemporlityRecord(new ConfigRecord("host", "beta", t2, Instant.MAX), dao);
+handler.writeTemporalityRecord(new ConfigRecord("host", "beta", t2, Instant.MAX), dao);
 // Storage: alpha [t1, t2)
 //          beta  [t2, MAX)
 
 // Step 3: insert a short record inside beta's range → Case F
 // beta is split around gamma
-handler.writeTemporlityRecord(new ConfigRecord("host", "gamma", t2, t3), dao);
+handler.writeTemporalityRecord(new ConfigRecord("host", "gamma", t2, t3), dao);
 // Storage: alpha [t1, t2)     (unchanged)
 //          gamma [t2, t3)     (new)
 //          beta  [t3, MAX)    (remainder)
 
 // Step 4: replace gamma with the same validFrom but an earlier validTill → Case H
 Instant t25 = Instant.parse("2025-07-01T00:00:00Z");
-handler.writeTemporlityRecord(new ConfigRecord("host", "delta", t2, t25), dao);
+handler.writeTemporalityRecord(new ConfigRecord("host", "delta", t2, t25), dao);
 // Storage: alpha [t1,  t2)    (unchanged)
 //          delta [t2,  t25)   (replaced gamma)
 //          gamma [t25, t3)    (remainder of gamma)
@@ -484,7 +489,7 @@ handler.writeTemporlityRecord(new ConfigRecord("host", "delta", t2, t25), dao);
 
 ## What the library covers
 
-- **All temporal record mutations** via a single method: `writeTemporlityRecord`.
+- **All temporal record mutations** via a single method: `writeTemporalityRecord`.
 - **Eight canonical overlap cases** (A–H) including remainder preservation when an existing record
   extends beyond a newly written record that shares the same `validFrom`.
 - **Any record type** via generics — primary key, data key, and record type are all type parameters.
@@ -517,7 +522,7 @@ handler.writeTemporlityRecord(new ConfigRecord("host", "delta", t2, t25), dao);
 is created lazily and safely without any synchronization cost after the first access.
 
 `getTemporalityHandler()` returns a single shared `TemporalityHandlerImpl` instance.
-`writeTemporlityRecord` itself carries no per-call mutable state and can be called concurrently
+`writeTemporalityRecord` itself carries no per-call mutable state and can be called concurrently
 from any number of threads without additional synchronization.
 
 The one mutable field, `maxValidTill`, is declared `volatile`. `setMaxValidTill` should be called

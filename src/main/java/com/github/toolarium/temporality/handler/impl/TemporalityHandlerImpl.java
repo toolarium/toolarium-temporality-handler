@@ -17,6 +17,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -57,15 +58,28 @@ import org.slf4j.LoggerFactory;
  * }</code>
  */
 public final class TemporalityHandlerImpl implements ITemporalityHandler {
+    /** The default canonical maximum validTill: 9999-12-31T12:00:00Z. */
+    public static final Instant DEFAULT_MAX_VALID_TILL = LocalDateTime.of(9999, Month.DECEMBER, 31, 12, 0, 0).toInstant(ZoneOffset.UTC);
     private static final Logger log = LoggerFactory.getLogger(TemporalityHandlerImpl.class);
-    private volatile Instant maxValidTill = LocalDateTime.of(9999, Month.DECEMBER, 31, 12, 0, 0).toInstant(ZoneOffset.UTC);
+    private volatile Instant maxValidTill = DEFAULT_MAX_VALID_TILL;
 
 
     /**
      * @see com.github.toolarium.temporality.handler.ITemporalityHandler#writeTemporlityRecord(com.github.toolarium.temporality.handler.ITemporalityRecord, com.github.toolarium.temporality.handler.IDAOService)
+     * @deprecated misspelled name, since 1.1.2; use {@link #writeTemporalityRecord(ITemporalityRecord, IDAOService)}.
      */
+    @Deprecated
     @Override
     public <R extends ITemporalityRecord<R, P, D>, P, D> int writeTemporlityRecord(R record, IDAOService<R> daoService) {
+        return writeTemporalityRecord(record, daoService);
+    }
+
+
+    /**
+     * @see com.github.toolarium.temporality.handler.ITemporalityHandler#writeTemporalityRecord(com.github.toolarium.temporality.handler.ITemporalityRecord, com.github.toolarium.temporality.handler.IDAOService)
+     */
+    @Override
+    public <R extends ITemporalityRecord<R, P, D>, P, D> int writeTemporalityRecord(R record, IDAOService<R> daoService) {
         if (record == null) {
             throw new IllegalArgumentException("record must not be null");
         }
@@ -96,10 +110,16 @@ public final class TemporalityHandlerImpl implements ITemporalityHandler {
         }
         int result = 0;
 
-        List<R> resultList = new ArrayList<>(readTemporalityRecordList(daoService, effectiveRecord));
+        List<R> resultList = new ArrayList<>(readTemporalityRecordList(daoService, effectiveRecord, effectiveRecord.getValidFrom()));
         for (int i = resultList.size() - 1; i >= 0; i--) {
             R entry = resultList.get(i);
-            if (entry.getValidFrom() != null && !entry.getValidFrom().isBefore(localMax)) {
+            if (!Objects.equals(entry.getDataKey(), effectiveRecord.getDataKey())) {
+                // defensive: never touch records of another data key, even if the DAO search returns them
+                if (log.isDebugEnabled()) {
+                    log.debug("Ignore entry of another data key: {}", toString(entry));
+                }
+                resultList.remove(i);
+            } else if (entry.getValidFrom() != null && !entry.getValidFrom().isBefore(localMax)) {
                 result += deleteTemporalRecord(daoService, entry, () -> "Delete out-of-range entry (validFrom >= maxValidTill): " + toString(entry));
                 resultList.remove(i);
             } else if (entry.getValidTill() == null || entry.getValidTill().isAfter(localMax)) {
@@ -112,12 +132,13 @@ public final class TemporalityHandlerImpl implements ITemporalityHandler {
         if (!resultList.isEmpty()) {
             // terminate entries
             boolean ignore = false;
+            List<R> compareEntryCache = new ArrayList<>(1); // one copy of the record per write, created lazily for Case A
             for (R existingEntry : resultList) {
                 if (log.isDebugEnabled()) {
                     log.debug("Check record {} ({}) for update...", effectiveRecord.getDataKey(), effectiveRecord.getPrimaryKey());
                 }
 
-                KeyValueHolder<Integer, Boolean> k = updateExistingRecords(daoService, effectiveRecord, existingEntry);
+                KeyValueHolder<Integer, Boolean> k = updateExistingRecords(daoService, effectiveRecord, existingEntry, compareEntryCache);
                 result += k.getKey();
                 if (Boolean.TRUE.equals(k.getValue())) {
                     ignore = true;
@@ -173,16 +194,17 @@ public final class TemporalityHandlerImpl implements ITemporalityHandler {
      * @param daoService the dao service
      * @param record the record
      * @param existingEntry the existing record
+     * @param compareEntryCache holds the reusable copy of the record for the comparison (Case A), empty until first needed
      * @return the number of updated records
      */
-    protected <R extends ITemporalityRecord<R, P, D>, P, D> KeyValueHolder<Integer, Boolean> updateExistingRecords(IDAOService<R> daoService, R record, R existingEntry) {
+    protected <R extends ITemporalityRecord<R, P, D>, P, D> KeyValueHolder<Integer, Boolean> updateExistingRecords(IDAOService<R> daoService, R record, R existingEntry, List<R> compareEntryCache) {
         int result = 0;
         Boolean ignoreRecord = Boolean.FALSE;
 
         if (isNotEmpty(existingEntry.getValidFrom()) && isNotEmpty(record.getValidFrom())
             && existingEntry.getValidFrom().isBefore(record.getValidFrom())) { // <
             // existing entries starting earlier
-            if (existingEntry.getValidTill().isBefore(record.getValidFrom())) { // <
+            if (!existingEntry.getValidTill().isAfter(record.getValidFrom())) { // <= (ends before or exactly at the start: nothing to change)
                 // Case B: Add
                 if (log.isDebugEnabled()) {
                     log.debug("Keep original entry, because it is before (Case B): {}", toString(existingEntry));
@@ -221,7 +243,10 @@ public final class TemporalityHandlerImpl implements ITemporalityHandler {
                 }
             } else {
                 // check if it is the same
-                R compareEntry = record.clone();
+                if (compareEntryCache.isEmpty()) {
+                    compareEntryCache.add(record.clone());
+                }
+                R compareEntry = compareEntryCache.get(0);
                 compareEntry.setPrimaryKey(existingEntry.getPrimaryKey());
 
                 if (existingEntry.equals(compareEntry)) {
@@ -234,7 +259,7 @@ public final class TemporalityHandlerImpl implements ITemporalityHandler {
                 } else if (isNotEmpty(existingEntry.getValidFrom()) && isNotEmpty(record.getValidFrom())
                           && isNotEmpty(existingEntry.getDataKey()) && existingEntry.getDataKey().equals(record.getDataKey())
                           && existingEntry.getValidFrom().equals(record.getValidFrom())
-                          && (record.getPrimaryKey() == null || existingEntry.getPrimaryKey().equals(record.getPrimaryKey()))) {
+                          && (record.getPrimaryKey() == null || Objects.equals(existingEntry.getPrimaryKey(), record.getPrimaryKey()))) {
                     // Case H: terminate -> delete
                     R entry = record.clone();
                     entry.setPrimaryKey(existingEntry.getPrimaryKey());
@@ -327,12 +352,13 @@ public final class TemporalityHandlerImpl implements ITemporalityHandler {
      * @param <T> the generic type
      * @param recordFilter the record
      * @param daoService the service
+     * @param validTillFrom the earliest validTill of the relevant records (inclusive)
      * @return the result
      * @throws RuntimeException if the DAO search fails
      */
-    protected <T> List<T> readTemporalityRecordList(IDAOService<T> daoService, T recordFilter) {
+    protected <T> List<T> readTemporalityRecordList(IDAOService<T> daoService, T recordFilter, Instant validTillFrom) {
         try {
-            List<T> result = daoService.search(recordFilter);
+            List<T> result = daoService.search(recordFilter, validTillFrom);
             if (result == null) {
                 return Collections.emptyList();
             }

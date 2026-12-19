@@ -6,8 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [ 1.1.2 ] - 2026-12-19
+### Added
+- Added `ITemporalityHandler.writeTemporalityRecord`, the correctly spelled replacement of `writeTemporlityRecord`.
+- Added the optional `IDAOService.search(R recordFilter, Instant validTillFrom)` to load only the records still relevant for a write instead of the whole history. Without an override nothing changes.
+- Added a `TemporalityNormalizerImpl` constructor which takes the maximum `validTill`; the factory normalizer uses the maximum set via `setMaxValidTill`.
+
+### Changed
+- Fewer DAO writes: records which would not change are no longer written again.
+- `ITemporalityNormalizer.normalize` checks for overlaps before writing anything.
+- `ITemporalityNormalizer.normalize` no longer modifies the input records.
+- Faster normalization of data keys with many records.
+- Documented the `equals` contract of `ITemporalityRecord`, the transaction requirements of `IDAOService`, and the action types passed to `IDAOService.write`.
+- README: added a warning that lowering the maximum `validTill` deletes or caps stored records.
+
+### Deprecated
+- `ITemporalityHandler.writeTemporlityRecord` (misspelled); use `writeTemporalityRecord`.
+
 ### Fixed
-- A record whose `validFrom` is at or after the maximum `validTill` is rejected with an `IllegalArgumentException`, also if its `validTill` is `Instant.MAX` or after the maximum.
+- A record whose `validFrom` is at or after the maximum `validTill` is rejected with an `IllegalArgumentException`.
+- `ITemporalityNormalizer.normalize` rejects records of different data keys instead of terminating records of other data keys.
+- `writeTemporalityRecord` no longer touches records of another data key returned by `IDAOService.search`.
+- `ITemporalityNormalizer.normalize` no longer loses the `validTill` of a record without `validFrom`.
+- `ITemporalityNormalizer.normalize` no longer terminates open-ended records (`validTill` `null`); they are treated as ending at the maximum `validTill`, like in `writeTemporalityRecord`.
+- A retry of `ITemporalityNormalizer.normalize` after a failed DAO write no longer leaves records active.
+- Fixed a `NullPointerException` in `writeTemporalityRecord` when a stored record had no primary key.
 
 ## [ 1.1.1 ] - 2026-09-26
 ### Changed

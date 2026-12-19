@@ -71,6 +71,20 @@ public class TemporalityNormalizerTest {
     }
 
 
+    /**
+     * Records with different data keys must throw and must not cause any DAO call.
+     */
+    @Test
+    public void normalizeMixedDataKeysThrows() {
+        ITemporalityNormalizer normalizer = TemporalityHandlerFactory.getInstance().getTemporalityNormalizer();
+        MyRecordDAO store = new MyRecordDAO();
+        List<MyRecord> records = Arrays.asList(new MyRecord(1L, KEY, VAL_A, T0, T2), new MyRecord(2L, "other", VAL_B, T1, T2));
+        assertThrows(IllegalArgumentException.class,
+            () -> normalizer.normalize(records, store));
+        assertEquals(0, store.getNumberOfRecords());
+    }
+
+
     // ---------------------------------------------------------------------------
     // Empty input
     // ---------------------------------------------------------------------------
@@ -172,18 +186,17 @@ public class TemporalityNormalizerTest {
     // ---------------------------------------------------------------------------
 
     /**
-     * A zero-length record is invisible to the timeline and gets terminated.
+     * A zero-length record is already terminated: it is not written again, because nothing would change.
      */
     @Test
-    public void normalizeZeroLengthRecordIsTerminated() {
+    public void normalizeZeroLengthRecordIsNotWrittenAgain() {
         ITemporalityNormalizer normalizer = TemporalityHandlerFactory.getInstance().getTemporalityNormalizer();
         MyRecord rec = new MyRecord(1L, KEY, "v", T0, T0);
         MyRecordDAO store = new MyRecordDAO();
         normalizer.normalize(list(rec), store);
 
         assertTrue(store.getUpdated().isEmpty());
-        assertEquals(1, store.getTerminated().size());
-        assertEquals(Long.valueOf(1L), store.getTerminated().get(0).getPrimaryKey());
+        assertTrue(store.getTerminated().isEmpty());
         assertTrue(store.getCreated().isEmpty());
     }
 
@@ -230,4 +243,69 @@ public class TemporalityNormalizerTest {
     }
 
 
+    /**
+     * A record without validFrom is not terminated, so its validTill is not lost.
+     */
+    @Test
+    public void recordWithoutValidFromKeepsValidTill() {
+        ITemporalityNormalizer normalizer = TemporalityHandlerFactory.getInstance().getTemporalityNormalizer();
+        MyRecordDAO store = new MyRecordDAO();
+        MyRecord noValidFrom = new MyRecord(2L, KEY, VAL_A, null, T2);
+        MyRecord active = new MyRecord(3L, KEY, VAL_B, T0, T2);
+
+        normalizer.normalize(Arrays.asList(noValidFrom, active), store);
+
+        assertTrue(store.getTerminated().isEmpty());
+        assertEquals(1, store.getUpdated().size());
+        assertEquals(T2, noValidFrom.getValidTill());
+    }
+
+
+    /**
+     * The input records are not modified: a terminated record is written as a copy, so a retry with the same list
+     * after a failed DAO write terminates it again.
+     */
+    @Test
+    public void inputRecordsAreNotModifiedAndRetryTerminatesAgain() {
+        ITemporalityNormalizer normalizer = TemporalityHandlerFactory.getInstance().getTemporalityNormalizer();
+        MyRecord a = new MyRecord(1L, KEY, VAL_A, T0, T2);
+        MyRecord b = new MyRecord(2L, KEY, VAL_B, T0, T2);
+        MyRecordDAO failingStore = new MyRecordDAO() {
+            @Override
+            public synchronized void write(TemporalityActionType temporalityActionType, MyRecord inputRecord) {
+                if (TemporalityActionType.TERMINATE.equals(temporalityActionType)) {
+                    throw new IllegalStateException("simulated failure");
+                }
+                super.write(temporalityActionType, inputRecord);
+            }
+        };
+        List<MyRecord> records = list(a, b);
+        assertThrows(IllegalStateException.class, () -> normalizer.normalize(records, failingStore));
+        assertEquals(T2, b.getValidTill());
+
+        MyRecordDAO store = new MyRecordDAO();
+        normalizer.normalize(records, store);
+        assertEquals(1, store.getTerminated().size());
+        assertEquals(Long.valueOf(2L), store.getTerminated().get(0).getPrimaryKey());
+        assertEquals(T0, store.getTerminated().get(0).getValidTill());
+        assertEquals(T2, b.getValidTill());
+    }
+
+
+    /**
+     * An open-ended record (validTill null) is treated like the temporality handler does: as ending at the maximum
+     * validTill. It is kept and written with the maximum, not terminated.
+     */
+    @Test
+    public void openEndedRecordIsKeptWithMaxValidTill() {
+        ITemporalityNormalizer normalizer = TemporalityHandlerFactory.getInstance().getTemporalityNormalizer();
+        MyRecord open = new MyRecord(1L, KEY, VAL_A, T0, null);
+        MyRecordDAO store = new MyRecordDAO();
+        normalizer.normalize(list(open), store);
+
+        assertTrue(store.getTerminated().isEmpty());
+        assertEquals(1, store.getUpdated().size());
+        assertEquals(TemporalityHandlerFactory.getInstance().getMaxValidTill(), store.getUpdated().get(0).getValidTill());
+        assertEquals(null, open.getValidTill());
+    }
 }

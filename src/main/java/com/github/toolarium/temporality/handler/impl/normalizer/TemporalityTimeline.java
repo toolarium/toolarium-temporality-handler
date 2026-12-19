@@ -10,6 +10,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.PriorityQueue;
 import java.util.TreeSet;
 
 
@@ -58,51 +59,56 @@ public final class TemporalityTimeline {
             }
         }
 
-        TreeSet<Instant> boundaries = new TreeSet<>();
+        TreeSet<Instant> boundarySet = new TreeSet<>();
         for (R record : visible) {
-            boundaries.add(record.getValidFrom());
-            boundaries.add(record.getValidTill());
+            boundarySet.add(record.getValidFrom());
+            boundarySet.add(record.getValidTill());
         }
+        List<Instant> boundaries = new ArrayList<>(boundarySet);
+
+        // record indexes ordered by start, to activate the records while sweeping over the boundaries
+        List<Integer> byStart = new ArrayList<>();
+        for (int i = 0; i < visible.size(); i++) {
+            byStart.add(i);
+        }
+        byStart.sort(Comparator.comparing((Integer i) -> visible.get(i).getValidFrom()));
+
+        // active records, the highest priority first; equal priority: the first in the list wins
+        Comparator<Integer> byPriority = (a, b) -> priority.compare(visible.get(a), visible.get(b));
+        PriorityQueue<Integer> active = new PriorityQueue<>(byPriority.thenComparing(Comparator.naturalOrder()));
 
         List<R> segments = new ArrayList<>();
         R currentWinner = null;
         Instant segmentStart = null;
-        Instant previous = null;
-        for (Instant boundary : boundaries) {
-            if (previous != null) {
-                R winner = winner(visible, priority, previous, boundary);
-                if (winner != currentWinner) {
-                    addSegment(segments, currentWinner, segmentStart, previous);
-                    currentWinner = winner;
-                    segmentStart = previous;
-                }
+        int nextStart = 0;
+        for (int b = 0; b + 1 < boundaries.size(); b++) {
+            Instant from = boundaries.get(b);
+
+            // activate the records starting at or before this boundary
+            while (nextStart < byStart.size() && !visible.get(byStart.get(nextStart)).getValidFrom().isAfter(from)) {
+                active.add(byStart.get(nextStart));
+                nextStart++;
             }
-            previous = boundary;
+
+            // drop ended records from the top (lazy removal: an ended record never becomes active again)
+            while (!active.isEmpty() && !visible.get(active.peek()).getValidTill().isAfter(from)) {
+                active.poll();
+            }
+
+            R winner = null;
+            if (!active.isEmpty()) {
+                winner = visible.get(active.peek());
+            }
+            if (winner != currentWinner) {
+                addSegment(segments, currentWinner, segmentStart, from);
+                currentWinner = winner;
+                segmentStart = from;
+            }
         }
-        addSegment(segments, currentWinner, segmentStart, previous);
+        if (!boundaries.isEmpty()) {
+            addSegment(segments, currentWinner, segmentStart, boundaries.get(boundaries.size() - 1));
+        }
         return segments;
-    }
-
-
-    /**
-     * Returns the record with the highest priority covering the interval {@code [from, till)}.
-     *
-     * @param records the visible records
-     * @param priority the priority order, the highest priority first
-     * @param from the start of the interval
-     * @param till the end of the interval
-     * @param <R> the record type
-     * @return the winning record, {@code null} if no record covers the interval
-     */
-    private static <R extends ITemporalityRecord<R, ?, ?>> R winner(List<R> records, Comparator<? super R> priority, Instant from, Instant till) {
-        R winner = null;
-        for (R record : records) {
-            boolean covers = !record.getValidFrom().isAfter(from) && !record.getValidTill().isBefore(till);
-            if (covers && (winner == null || priority.compare(record, winner) < 0)) {
-                winner = record;
-            }
-        }
-        return winner;
     }
 
 

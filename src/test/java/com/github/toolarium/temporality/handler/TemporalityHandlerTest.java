@@ -16,6 +16,7 @@ import java.time.Month;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -109,7 +110,7 @@ public class TemporalityHandlerTest {
         assertEquals(((MyRecordDAO)daoService).getNumberOfRecords(), size);
 
         int i = 2;
-        TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporlityRecord(new MyRecord(KEY + i, VALUE + i, referenceTimestamp, Instant.MAX), daoService);
+        TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporalityRecord(new MyRecord(KEY + i, VALUE + i, referenceTimestamp, Instant.MAX), daoService);
 
         assertEquals(((MyRecordDAO)daoService).getData().size(), size);
         assertEquals(((MyRecordDAO)daoService).getNumberOfRecords(), size);
@@ -137,7 +138,7 @@ public class TemporalityHandlerTest {
         int i = 3;
         TemporalityHandlerFactory.getInstance()
                 .getTemporalityHandler()
-                .writeTemporlityRecord(new MyRecord(KEY + i,
+                .writeTemporalityRecord(new MyRecord(KEY + i,
                                                     VALUE + i,
                                                     DateTimeFormatter.ISO_DATE_TIME.parse("2014-05-30T13:11:10Z", Instant::from),
                                                     DateTimeFormatter.ISO_DATE_TIME.parse("2014-05-31T13:11:10Z", Instant::from)),
@@ -173,7 +174,7 @@ public class TemporalityHandlerTest {
         int i = 3;
         TemporalityHandlerFactory.getInstance()
                 .getTemporalityHandler()
-                .writeTemporlityRecord(new MyRecord(KEY + i,
+                .writeTemporalityRecord(new MyRecord(KEY + i,
                                                     VALUE + i,
                                                     DateTimeFormatter.ISO_DATE_TIME.parse("2014-05-01T13:11:10Z", Instant::from),
                                                     DateTimeFormatter.ISO_DATE_TIME.parse("2014-05-16T13:11:10Z", Instant::from)),
@@ -209,7 +210,7 @@ public class TemporalityHandlerTest {
         int i = 2;
         TemporalityHandlerFactory.getInstance()
                 .getTemporalityHandler()
-                .writeTemporlityRecord(new MyRecord(KEY + i,
+                .writeTemporalityRecord(new MyRecord(KEY + i,
                                                     VALUE + i,
                                                     referenceTimestamp.plus(4, ChronoUnit.DAYS),
                                                     Instant.MAX),
@@ -242,7 +243,7 @@ public class TemporalityHandlerTest {
         int i = 2;
         TemporalityHandlerFactory.getInstance()
                 .getTemporalityHandler()
-                .writeTemporlityRecord(new MyRecord(KEY + i,
+                .writeTemporalityRecord(new MyRecord(KEY + i,
                                                     VALUE + i,
                                                     referenceTimestamp.minus(1, ChronoUnit.DAYS),
                                                     referenceTimestamp.plus(1, ChronoUnit.DAYS)),
@@ -282,7 +283,7 @@ public class TemporalityHandlerTest {
         int i = 2;
         TemporalityHandlerFactory.getInstance()
                 .getTemporalityHandler()
-                .writeTemporlityRecord(new MyRecord(KEY + i,
+                .writeTemporalityRecord(new MyRecord(KEY + i,
                                                     VALUE + i,
                                                     referenceTimestamp.minus(1, ChronoUnit.DAYS),
                                                     referenceTimestamp.plus(1, ChronoUnit.DAYS)),
@@ -315,7 +316,7 @@ public class TemporalityHandlerTest {
         int i = 2;
         TemporalityHandlerFactory.getInstance()
                 .getTemporalityHandler()
-                .writeTemporlityRecord(new MyRecord(KEY + i,
+                .writeTemporalityRecord(new MyRecord(KEY + i,
                                                     VALUE + i + NEW,
                                                     referenceTimestamp.plus(3, ChronoUnit.DAYS),
                                                     referenceTimestamp.plus(5, ChronoUnit.DAYS)),
@@ -351,7 +352,7 @@ public class TemporalityHandlerTest {
         int i = 2;
         TemporalityHandlerFactory.getInstance()
                 .getTemporalityHandler()
-                .writeTemporlityRecord(new MyRecord(KEY + i,
+                .writeTemporalityRecord(new MyRecord(KEY + i,
                                                     VALUE + i + "new1",
                                                     referenceTimestamp.plus(2, ChronoUnit.DAYS),
                                                     referenceTimestamp.plus(3, ChronoUnit.DAYS)),
@@ -359,7 +360,7 @@ public class TemporalityHandlerTest {
 
         TemporalityHandlerFactory.getInstance()
                 .getTemporalityHandler()
-                .writeTemporlityRecord(new MyRecord(KEY + i,
+                .writeTemporalityRecord(new MyRecord(KEY + i,
                                                     VALUE + i + "new2",
                                                     referenceTimestamp.plus(4, ChronoUnit.DAYS),
                                                     referenceTimestamp.plus(5, ChronoUnit.DAYS)),
@@ -367,7 +368,7 @@ public class TemporalityHandlerTest {
 
         TemporalityHandlerFactory.getInstance()
                 .getTemporalityHandler()
-                .writeTemporlityRecord(new MyRecord(KEY + i,
+                .writeTemporalityRecord(new MyRecord(KEY + i,
                                                     VALUE + i + NEW,
                                                     referenceTimestamp,
                                                     referenceTimestamp.plus(6, ChronoUnit.DAYS)),
@@ -404,7 +405,7 @@ public class TemporalityHandlerTest {
 
         TemporalityHandlerFactory.getInstance()
                 .getTemporalityHandler()
-                .writeTemporlityRecord(new MyRecord(KEY + i,
+                .writeTemporalityRecord(new MyRecord(KEY + i,
                                                     VALUE + i + "new2",
                                                     referenceTimestamp,
                                                     referenceTimestamp.plus(3, ChronoUnit.DAYS)),
@@ -436,11 +437,11 @@ public class TemporalityHandlerTest {
 
         // record a: [2025-01-01, MAX)
         TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-                .writeTemporlityRecord(new MyRecord(SMTP_HOST, "mail.example.com", start, Instant.MAX), daoService);
+                .writeTemporalityRecord(new MyRecord(SMTP_HOST, "mail.example.com", start, Instant.MAX), daoService);
 
         // record b: [2025-01-01, 2026-01-01) — same start, earlier end
         TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-                .writeTemporlityRecord(new MyRecord(SMTP_HOST, "new-mail.example.com", start, mid), daoService);
+                .writeTemporalityRecord(new MyRecord(SMTP_HOST, "new-mail.example.com", start, mid), daoService);
 
         List<MyRecord> recordList = ((MyRecordDAO)daoService).getData().get(SMTP_HOST);
         assertEquals(2, recordList.size());
@@ -465,10 +466,10 @@ public class TemporalityHandlerTest {
         Instant future = DateTimeFormatter.ISO_DATE_TIME.parse("2030-01-01T00:00:00Z", Instant::from);
 
         TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-                .writeTemporlityRecord(new MyRecord(SMTP_HOST, VAL_A, future, Instant.MAX), daoService);
+                .writeTemporalityRecord(new MyRecord(SMTP_HOST, VAL_A, future, Instant.MAX), daoService);
 
         TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-                .writeTemporlityRecord(new MyRecord(SMTP_HOST, "b", now, future), daoService);
+                .writeTemporalityRecord(new MyRecord(SMTP_HOST, "b", now, future), daoService);
 
         List<MyRecord> recordList = ((MyRecordDAO)daoService).getData().get(SMTP_HOST);
         assertEquals(2, recordList.size());
@@ -494,11 +495,11 @@ public class TemporalityHandlerTest {
 
         // future-only record written first
         TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-                .writeTemporlityRecord(new MyRecord(SMTP_HOST, VAL_A, future, Instant.MAX), daoService);
+                .writeTemporalityRecord(new MyRecord(SMTP_HOST, VAL_A, future, Instant.MAX), daoService);
 
         // present record supersedes it
         TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-                .writeTemporlityRecord(new MyRecord(SMTP_HOST, "b", now, Instant.MAX), daoService);
+                .writeTemporalityRecord(new MyRecord(SMTP_HOST, "b", now, Instant.MAX), daoService);
 
         List<MyRecord> recordList = ((MyRecordDAO)daoService).getData().get(SMTP_HOST);
         assertEquals(1, recordList.size(), "only one smtpHost value must exist at any point in time");
@@ -527,7 +528,7 @@ public class TemporalityHandlerTest {
 
             // new write ends before the future entry starts → Case C keeps it, but validTill must be capped in DB
             TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-                    .writeTemporlityRecord(new MyRecord(SMTP_HOST, VAL_A, start, mid), daoService);
+                    .writeTemporalityRecord(new MyRecord(SMTP_HOST, VAL_A, start, mid), daoService);
 
             List<MyRecord> recordList = ((MyRecordDAO)daoService).getData().get(SMTP_HOST);
             assertEquals(2, recordList.size());
@@ -560,7 +561,7 @@ public class TemporalityHandlerTest {
 
             // a normal write must clean up the out-of-range entry
             TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-                    .writeTemporlityRecord(new MyRecord(SMTP_HOST, VAL_A, start, customMax), daoService);
+                    .writeTemporalityRecord(new MyRecord(SMTP_HOST, VAL_A, start, customMax), daoService);
 
             List<MyRecord> recordList = ((MyRecordDAO)daoService).getData().get(SMTP_HOST);
             assertEquals(1, recordList.size());
@@ -586,7 +587,7 @@ public class TemporalityHandlerTest {
         try {
             IDAOService<MyRecord> daoService = new MyRecordDAO();
             TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-                    .writeTemporlityRecord(new MyRecord(SMTP_HOST, VAL_A, start, beyond), daoService);
+                    .writeTemporalityRecord(new MyRecord(SMTP_HOST, VAL_A, start, beyond), daoService);
 
             List<MyRecord> recordList = ((MyRecordDAO)daoService).getData().get(SMTP_HOST);
             assertEquals(1, recordList.size());
@@ -609,7 +610,7 @@ public class TemporalityHandlerTest {
         Instant beyondMax = LocalDateTime.of(10000, Month.JANUARY, 15, 0, 0, 0).toInstant(ZoneOffset.UTC);
 
         TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-                .writeTemporlityRecord(new MyRecord(SMTP_HOST, VAL_A, start, beyondMax), daoService);
+                .writeTemporalityRecord(new MyRecord(SMTP_HOST, VAL_A, start, beyondMax), daoService);
 
         List<MyRecord> recordList = ((MyRecordDAO)daoService).getData().get(SMTP_HOST);
         assertEquals(1, recordList.size());
@@ -624,7 +625,7 @@ public class TemporalityHandlerTest {
     public void writeNullRecordThrows() {
         IDAOService<MyRecord> daoService = new MyRecordDAO();
         assertThrows(IllegalArgumentException.class, () ->
-            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporlityRecord(null, daoService));
+            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporalityRecord(null, daoService));
     }
 
 
@@ -635,7 +636,7 @@ public class TemporalityHandlerTest {
     public void writeNullDaoServiceThrows() {
         MyRecord record = new MyRecord(KEY, VALUE, referenceTimestamp, Instant.MAX);
         assertThrows(IllegalArgumentException.class, () ->
-            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporlityRecord(record, null));
+            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporalityRecord(record, null));
     }
 
 
@@ -647,7 +648,7 @@ public class TemporalityHandlerTest {
         IDAOService<MyRecord> daoService = new MyRecordDAO();
         MyRecord record = new MyRecord(KEY, VALUE, null, Instant.MAX);
         assertThrows(IllegalArgumentException.class, () ->
-            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporlityRecord(record, daoService));
+            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporalityRecord(record, daoService));
     }
 
 
@@ -659,7 +660,7 @@ public class TemporalityHandlerTest {
         IDAOService<MyRecord> daoService = new MyRecordDAO();
         MyRecord record = new MyRecord(KEY, VALUE, referenceTimestamp, null);
         assertThrows(IllegalArgumentException.class, () ->
-            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporlityRecord(record, daoService));
+            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporalityRecord(record, daoService));
     }
 
 
@@ -671,7 +672,7 @@ public class TemporalityHandlerTest {
         IDAOService<MyRecord> daoService = new MyRecordDAO();
         MyRecord reversed = new MyRecord(KEY, VALUE, referenceTimestamp.plus(1, ChronoUnit.DAYS), referenceTimestamp);
         assertThrows(IllegalArgumentException.class, () ->
-            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporlityRecord(reversed, daoService));
+            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporalityRecord(reversed, daoService));
     }
 
 
@@ -683,7 +684,7 @@ public class TemporalityHandlerTest {
         IDAOService<MyRecord> daoService = new MyRecordDAO();
         MyRecord zero = new MyRecord(KEY, VALUE, referenceTimestamp, referenceTimestamp);
         assertThrows(IllegalArgumentException.class, () ->
-            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporlityRecord(zero, daoService));
+            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporalityRecord(zero, daoService));
     }
 
 
@@ -697,10 +698,10 @@ public class TemporalityHandlerTest {
         Instant max = DateTimeFormatter.ISO_DATE_TIME.parse("9999-12-31T12:00:00Z", Instant::from);
         MyRecord atMax = new MyRecord(KEY, VALUE, max, Instant.MAX);
         assertThrows(IllegalArgumentException.class, () ->
-            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporlityRecord(atMax, daoService));
+            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporalityRecord(atMax, daoService));
         MyRecord afterMax = new MyRecord(KEY, VALUE, max.plusSeconds(1), Instant.MAX);
         assertThrows(IllegalArgumentException.class, () ->
-            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporlityRecord(afterMax, daoService));
+            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporalityRecord(afterMax, daoService));
         assertNull(((MyRecordDAO)daoService).getData().get(KEY));
     }
 
@@ -715,7 +716,7 @@ public class TemporalityHandlerTest {
         Instant max = DateTimeFormatter.ISO_DATE_TIME.parse("9999-12-31T12:00:00Z", Instant::from);
         MyRecord record = new MyRecord(KEY, VALUE, max.plusSeconds(1), max.plusSeconds(2));
         assertThrows(IllegalArgumentException.class, () ->
-            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporlityRecord(record, daoService));
+            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporalityRecord(record, daoService));
     }
 
 
@@ -732,7 +733,7 @@ public class TemporalityHandlerTest {
         };
         MyRecord record = new MyRecord(KEY, VALUE, referenceTimestamp, Instant.MAX);
         assertThrows(RuntimeException.class, () ->
-            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporlityRecord(record, daoService));
+            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporalityRecord(record, daoService));
     }
 
 
@@ -748,7 +749,7 @@ public class TemporalityHandlerTest {
             }
         };
         MyRecord record = new MyRecord(KEY, VALUE, referenceTimestamp, Instant.MAX);
-        int result = TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporlityRecord(record, daoService);
+        int result = TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporalityRecord(record, daoService);
         assertEquals(1, result);
     }
 
@@ -766,7 +767,7 @@ public class TemporalityHandlerTest {
         };
         MyRecord record = new MyRecord(KEY, VALUE, referenceTimestamp, Instant.MAX);
         assertThrows(RuntimeException.class, () ->
-            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporlityRecord(record, daoService));
+            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporalityRecord(record, daoService));
     }
 
 
@@ -784,14 +785,14 @@ public class TemporalityHandlerTest {
 
         // Setup: write an initial record — write() is not overridden, so storage works
         TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-            .writeTemporlityRecord(new MyRecord(KEY, VALUE,
+            .writeTemporalityRecord(new MyRecord(KEY, VALUE,
                                                referenceTimestamp,
                                                referenceTimestamp.plus(1, ChronoUnit.DAYS)), daoService);
 
         // Spanning record triggers Case G → delete() throws
         assertThrows(RuntimeException.class, () ->
             TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-                .writeTemporlityRecord(new MyRecord(KEY, VALUE + NEW,
+                .writeTemporalityRecord(new MyRecord(KEY, VALUE + NEW,
                                                    referenceTimestamp,
                                                    referenceTimestamp.plus(2, ChronoUnit.DAYS)), daoService));
     }
@@ -805,10 +806,10 @@ public class TemporalityHandlerTest {
         IDAOService<MyRecord> daoService = new MyRecordDAO();
 
         TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-            .writeTemporlityRecord(new MyRecord(KEY, VALUE, referenceTimestamp, Instant.MAX), daoService);
+            .writeTemporalityRecord(new MyRecord(KEY, VALUE, referenceTimestamp, Instant.MAX), daoService);
 
         TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-            .writeTemporlityRecord(new MyRecord(KEY, VALUE + NEW, referenceTimestamp, Instant.MAX), daoService);
+            .writeTemporalityRecord(new MyRecord(KEY, VALUE + NEW, referenceTimestamp, Instant.MAX), daoService);
 
         List<MyRecord> recordList = ((MyRecordDAO)daoService).getData().get(KEY);
         assertEquals(1, recordList.size());
@@ -832,10 +833,10 @@ public class TemporalityHandlerTest {
         Instant t4 = t1.plus(7, ChronoUnit.DAYS);
 
         TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-            .writeTemporlityRecord(new MyRecord(KEY, VALUE, t1, t3), daoService);
+            .writeTemporalityRecord(new MyRecord(KEY, VALUE, t1, t3), daoService);
 
         TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-            .writeTemporlityRecord(new MyRecord(KEY, VALUE + NEW, t2, t4), daoService);
+            .writeTemporalityRecord(new MyRecord(KEY, VALUE + NEW, t2, t4), daoService);
 
         List<MyRecord> recordList = ((MyRecordDAO)daoService).getData().get(KEY);
         assertEquals(2, recordList.size());
@@ -861,11 +862,11 @@ public class TemporalityHandlerTest {
 
         // Existing: [t2, t4)
         TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-            .writeTemporlityRecord(new MyRecord(KEY, VALUE, t2, t4), daoService);
+            .writeTemporalityRecord(new MyRecord(KEY, VALUE, t2, t4), daoService);
 
         // New: [t1, t3) — starts before existing, ends within existing
         TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-            .writeTemporlityRecord(new MyRecord(KEY, VALUE + NEW, t1, t3), daoService);
+            .writeTemporalityRecord(new MyRecord(KEY, VALUE + NEW, t1, t3), daoService);
 
         List<MyRecord> recordList = ((MyRecordDAO)daoService).getData().get(KEY);
         assertEquals(2, recordList.size());
@@ -891,11 +892,11 @@ public class TemporalityHandlerTest {
 
         // Existing: [t1, t4) — finite both ends
         TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-            .writeTemporlityRecord(new MyRecord(KEY, VALUE, t1, t4), daoService);
+            .writeTemporalityRecord(new MyRecord(KEY, VALUE, t1, t4), daoService);
 
         // New: [t2, t3) — fully within existing
         TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-            .writeTemporlityRecord(new MyRecord(KEY, VALUE + NEW, t2, t3), daoService);
+            .writeTemporalityRecord(new MyRecord(KEY, VALUE + NEW, t2, t3), daoService);
 
         List<MyRecord> recordList = ((MyRecordDAO)daoService).getData().get(KEY);
         assertEquals(3, recordList.size());
@@ -921,13 +922,13 @@ public class TemporalityHandlerTest {
         Instant t4 = t1.plus(6, ChronoUnit.DAYS);
 
         TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-            .writeTemporlityRecord(new MyRecord(KEY, VALUE + "1", t1, t2), daoService);
+            .writeTemporalityRecord(new MyRecord(KEY, VALUE + "1", t1, t2), daoService);
         TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-            .writeTemporlityRecord(new MyRecord(KEY, VALUE + "2", t2, t3), daoService);
+            .writeTemporalityRecord(new MyRecord(KEY, VALUE + "2", t2, t3), daoService);
 
         // Spanning record covers both existing records
         TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-            .writeTemporlityRecord(new MyRecord(KEY, VALUE + NEW, t1, t4), daoService);
+            .writeTemporalityRecord(new MyRecord(KEY, VALUE + NEW, t1, t4), daoService);
 
         List<MyRecord> recordList = ((MyRecordDAO)daoService).getData().get(KEY);
         assertEquals(1, recordList.size());
@@ -950,11 +951,11 @@ public class TemporalityHandlerTest {
 
         // existing written with Instant.MAX — normalised to canonical max on read
         TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-            .writeTemporlityRecord(new MyRecord(KEY, VALUE, t2, Instant.MAX), daoService);
+            .writeTemporalityRecord(new MyRecord(KEY, VALUE, t2, Instant.MAX), daoService);
 
         // new record uses near-max sentinel — also normalised → supersedes existing via Case G
         TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-            .writeTemporlityRecord(new MyRecord(KEY, VALUE + NEW, t1, nearMax), daoService);
+            .writeTemporalityRecord(new MyRecord(KEY, VALUE + NEW, t1, nearMax), daoService);
 
         List<MyRecord> recordList = ((MyRecordDAO)daoService).getData().get(KEY);
         assertEquals(1, recordList.size());
@@ -971,20 +972,20 @@ public class TemporalityHandlerTest {
 
         // First write: CREATE → 1
         int result = TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-            .writeTemporlityRecord(new MyRecord(KEY, VALUE, referenceTimestamp, Instant.MAX), daoService);
+            .writeTemporalityRecord(new MyRecord(KEY, VALUE, referenceTimestamp, Instant.MAX), daoService);
         assertEquals(1, result);
 
         // Identical record: Case A → 0
         result = TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-            .writeTemporlityRecord(new MyRecord(KEY, VALUE, referenceTimestamp, Instant.MAX), daoService);
+            .writeTemporalityRecord(new MyRecord(KEY, VALUE, referenceTimestamp, Instant.MAX), daoService);
         assertEquals(0, result);
 
         // Case F: insert within existing → 3 (terminate left + create right + update new)
         IDAOService<MyRecord> daoService2 = new MyRecordDAO();
         TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-            .writeTemporlityRecord(new MyRecord(KEY, VALUE, referenceTimestamp, Instant.MAX), daoService2);
+            .writeTemporalityRecord(new MyRecord(KEY, VALUE, referenceTimestamp, Instant.MAX), daoService2);
         result = TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-            .writeTemporlityRecord(new MyRecord(KEY, VALUE + NEW,
+            .writeTemporalityRecord(new MyRecord(KEY, VALUE + NEW,
                                                referenceTimestamp.plus(1, ChronoUnit.DAYS),
                                                referenceTimestamp.plus(3, ChronoUnit.DAYS)), daoService2);
         assertEquals(3, result);
@@ -1005,7 +1006,7 @@ public class TemporalityHandlerTest {
         };
         MyRecord record = new MyRecord(KEY, VALUE, referenceTimestamp, Instant.MAX);
         assertThrows(IllegalStateException.class, () ->
-            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporlityRecord(record, daoService));
+            TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporalityRecord(record, daoService));
     }
 
 
@@ -1032,11 +1033,158 @@ public class TemporalityHandlerTest {
         ITemporalityHandler h = TemporalityHandlerFactory.getInstance().getTemporalityHandler();
 
         for (int i = 1; i <= size; i++) {
-            h.writeTemporlityRecord(new MyRecord(KEY + i, VALUE + i, from, to), daoService);
+            h.writeTemporalityRecord(new MyRecord(KEY + i, VALUE + i, from, to), daoService);
         }
 
         assertEquals(((MyRecordDAO)daoService).getData().size(), size);
     }
 
 
+
+
+    /**
+     * Records of another data key returned by a too loose DAO search must not be touched.
+     */
+    @Test
+    public void entriesOfOtherDataKeyFromSearchAreIgnored() {
+        Instant start = DateTimeFormatter.ISO_DATE_TIME.parse(NOW_DATE, Instant::from);
+        MyRecord foreign = new MyRecord(4711L, "smtpHostBackup", "foreign", start, Instant.MAX);
+        MyRecordDAO daoService = new MyRecordDAO() {
+            @Override
+            public synchronized List<MyRecord> search(MyRecord recordFilter) {
+                List<MyRecord> result = new ArrayList<>();
+                List<MyRecord> own = super.search(recordFilter);
+                if (own != null) {
+                    result.addAll(own);
+                }
+                result.add(foreign);
+                return result;
+            }
+        };
+
+        TemporalityHandlerFactory.getInstance().getTemporalityHandler()
+                .writeTemporalityRecord(new MyRecord(SMTP_HOST, VAL_A, start, Instant.MAX), daoService);
+
+        assertEquals(1, daoService.getNumberOfRecords());
+        assertEquals(1, daoService.getCreated().size());
+        assertEquals(0, daoService.getTerminated().size());
+        assertEquals(0, daoService.getUpdated().size());
+        assertEquals(Instant.MAX, foreign.getValidTill());
+    }
+
+
+    /**
+     * A DAO which restricts the search to the relevant records (validTill not before the new validFrom) must lead to
+     * the same stored data as a DAO which returns the whole history.
+     */
+    @Test
+    public void rangedSearchStoresSameDataAsFullSearch() {
+        Instant start = DateTimeFormatter.ISO_DATE_TIME.parse(NOW_DATE, Instant::from);
+        java.util.Random random = new java.util.Random(4711);
+        for (int run = 0; run < 200; run++) {
+            MyRecordDAO fullDao = new MyRecordDAO();
+            MyRecordDAO rangedDao = new MyRecordDAO() {
+                @Override
+                public synchronized List<MyRecord> search(MyRecord recordFilter, Instant validTillFrom) {
+                    List<MyRecord> result = new ArrayList<>();
+                    List<MyRecord> all = search(recordFilter);
+                    if (all != null) {
+                        for (MyRecord r : all) {
+                            if (r.getValidTill() == null || !r.getValidTill().isBefore(validTillFrom)) {
+                                result.add(r);
+                            }
+                        }
+                    }
+                    return result;
+                }
+            };
+
+            int writes = 1 + random.nextInt(8);
+            for (int i = 0; i < writes; i++) {
+                Instant from = start.plus(random.nextInt(20), ChronoUnit.DAYS);
+                Instant till = Instant.MAX;
+                if (random.nextBoolean()) {
+                    till = from.plus(1 + random.nextInt(10), ChronoUnit.DAYS);
+                }
+                String value = "v" + random.nextInt(3);
+                TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporalityRecord(new MyRecord(SMTP_HOST, value, from, till), fullDao);
+                TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporalityRecord(new MyRecord(SMTP_HOST, value, from, till), rangedDao);
+            }
+
+            assertEquals(sortedRecords(fullDao), sortedRecords(rangedDao));
+        }
+    }
+
+
+    /**
+     * Get the stored records of the smtp host key as sorted strings (without primary keys).
+     *
+     * @param dao the dao
+     * @return the sorted records
+     */
+    private static List<String> sortedRecords(MyRecordDAO dao) {
+        List<String> result = new ArrayList<>();
+        List<MyRecord> records = dao.getData().get(SMTP_HOST);
+        if (records != null) {
+            for (MyRecord r : records) {
+                result.add(r.toString());
+            }
+        }
+        java.util.Collections.sort(result);
+        return result;
+    }
+
+
+    /**
+     * An existing entry which ends exactly where the new entry starts is kept unchanged and not written again.
+     */
+    @Test
+    public void touchingPredecessorIsNotWrittenAgain() {
+        Instant start = DateTimeFormatter.ISO_DATE_TIME.parse(NOW_DATE, Instant::from);
+        Instant end   = start.plus(10, ChronoUnit.DAYS);
+        MyRecordDAO daoService = new MyRecordDAO();
+        daoService.write(TemporalityActionType.CREATE, new MyRecord(SMTP_HOST, VAL_A, start, end));
+
+        int result = TemporalityHandlerFactory.getInstance().getTemporalityHandler()
+                .writeTemporalityRecord(new MyRecord(SMTP_HOST, "b", end, Instant.MAX), daoService);
+
+        assertEquals(1, result);
+        assertEquals(0, daoService.getTerminated().size());
+        assertEquals(2, daoService.getNumberOfRecords());
+    }
+
+
+    /**
+     * The correctly spelled method writes a new record.
+     */
+    @Test
+    public void writeTemporalityRecordWritesLikeDeprecatedMethod() {
+        Instant start = DateTimeFormatter.ISO_DATE_TIME.parse(NOW_DATE, Instant::from);
+        MyRecordDAO daoService = new MyRecordDAO();
+
+        int result = TemporalityHandlerFactory.getInstance().getTemporalityHandler()
+                .writeTemporalityRecord(new MyRecord(SMTP_HOST, VAL_A, start, Instant.MAX), daoService);
+
+        assertEquals(1, result);
+        assertEquals(1, daoService.getCreated().size());
+        assertEquals(1, daoService.getNumberOfRecords());
+    }
+
+
+    /**
+     * The deprecated, misspelled method still works and writes like the new one (backward compatibility).
+     */
+    @Test
+    @SuppressWarnings("deprecation")
+    public void deprecatedWriteTemporlityRecordStillWorks() {
+        Instant start = DateTimeFormatter.ISO_DATE_TIME.parse(NOW_DATE, Instant::from);
+        MyRecordDAO daoService = new MyRecordDAO();
+
+        int result = TemporalityHandlerFactory.getInstance().getTemporalityHandler()
+                .writeTemporlityRecord(new MyRecord(SMTP_HOST, VAL_A, start, Instant.MAX), daoService);
+
+        assertEquals(1, result);
+        assertEquals(1, daoService.getCreated().size());
+        assertEquals(1, daoService.getNumberOfRecords());
+    }
 }

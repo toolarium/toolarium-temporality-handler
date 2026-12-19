@@ -17,6 +17,8 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
+import java.util.TreeSet;
 import org.junit.jupiter.api.Test;
 
 
@@ -310,5 +312,116 @@ public class TemporalityImplTest {
     @SafeVarargs
     private static <R> List<R> list(R... items) {
         return new ArrayList<>(Arrays.asList(items));
+    }
+
+
+    // ---------------------------------------------------------------------------
+    // TemporalityTimeline — equivalence with the straightforward algorithm
+    // ---------------------------------------------------------------------------
+
+    /**
+     * The timeline must be identical to the result of the straightforward algorithm (for each interval between two
+     * boundaries, the highest-priority covering record wins; equal priority: the first in the list), on random data
+     * with many overlaps, equal starts, equal priorities and zero-length records.
+     */
+    @Test
+    public void computeMatchesStraightforwardAlgorithm() {
+        Random random = new Random(4711);
+        Comparator<MyRecord> byValue = Comparator.comparing(MyRecord::getValue);
+        for (int run = 0; run < 500; run++) {
+            List<MyRecord> records = new ArrayList<>();
+            int count = random.nextInt(30);
+            for (int i = 0; i < count; i++) {
+                Instant from = T0.plusSeconds(86400L * random.nextInt(20));
+                Instant till = from.plusSeconds(86400L * random.nextInt(10));
+                records.add(new MyRecord((long) i, KEY, "v" + random.nextInt(4), from, till));
+            }
+
+            assertSameTimeline(straightforwardTimeline(records, TemporalityPriority.latestStart()),
+                               TemporalityTimeline.compute(records, TemporalityPriority.latestStart()));
+            assertSameTimeline(straightforwardTimeline(records, byValue),
+                               TemporalityTimeline.compute(records, byValue));
+        }
+    }
+
+
+    /**
+     * Asserts that two timelines are identical, including the primary keys.
+     *
+     * @param expected the expected timeline
+     * @param actual the actual timeline
+     */
+    private static void assertSameTimeline(List<MyRecord> expected, List<MyRecord> actual) {
+        assertEquals(expected.size(), actual.size());
+        for (int i = 0; i < expected.size(); i++) {
+            assertEquals(expected.get(i).toString(), actual.get(i).toString());
+            assertEquals(expected.get(i).getPrimaryKey(), actual.get(i).getPrimaryKey());
+        }
+    }
+
+
+    /**
+     * The straightforward O(n^2) timeline algorithm, used as reference.
+     *
+     * @param records the records
+     * @param priority the priority, the highest first
+     * @return the timeline
+     */
+    private static List<MyRecord> straightforwardTimeline(List<MyRecord> records, Comparator<? super MyRecord> priority) {
+        List<MyRecord> visible = new ArrayList<>();
+        TreeSet<Instant> boundaries = new TreeSet<>();
+        for (MyRecord record : records) {
+            if (record.getValidFrom().isBefore(record.getValidTill())) {
+                visible.add(record);
+                boundaries.add(record.getValidFrom());
+                boundaries.add(record.getValidTill());
+            }
+        }
+
+        List<MyRecord> segments = new ArrayList<>();
+        MyRecord currentWinner = null;
+        Instant segmentStart = null;
+        Instant previous = null;
+        for (Instant boundary : boundaries) {
+            if (previous != null) {
+                MyRecord winner = null;
+                for (MyRecord record : visible) {
+                    boolean covers = !record.getValidFrom().isAfter(previous) && !record.getValidTill().isBefore(boundary);
+                    if (covers && (winner == null || priority.compare(record, winner) < 0)) {
+                        winner = record;
+                    }
+                }
+                if (winner != currentWinner) {
+                    addReferenceSegment(segments, currentWinner, segmentStart, previous);
+                    currentWinner = winner;
+                    segmentStart = previous;
+                }
+            }
+            previous = boundary;
+        }
+        addReferenceSegment(segments, currentWinner, segmentStart, previous);
+        return segments;
+    }
+
+
+    /**
+     * Adds a segment of the reference algorithm.
+     *
+     * @param segments the segments
+     * @param winner the winner, null for a gap
+     * @param from the start
+     * @param till the end
+     */
+    private static void addReferenceSegment(List<MyRecord> segments, MyRecord winner, Instant from, Instant till) {
+        if (winner == null) {
+            return;
+        }
+        MyRecord segment = winner.clone();
+        if (!(winner.getValidFrom().equals(from) && winner.getValidTill().equals(till))) {
+            segment.setPrimaryKey(null);
+        }
+        segment.setValidFrom(from);
+        segment.setValidTill(till);
+        segments.add(segment);
     }
 }
