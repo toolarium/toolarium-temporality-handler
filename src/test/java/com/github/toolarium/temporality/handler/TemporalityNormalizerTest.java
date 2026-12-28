@@ -108,7 +108,7 @@ public class TemporalityNormalizerTest {
     // ---------------------------------------------------------------------------
 
     /**
-     * A single record with no overlap is written with UPDATE and left unchanged.
+     * A single record with no overlap is left unchanged: it is not written.
      */
     @Test
     public void normalizeSingleRecordUnchanged() {
@@ -117,8 +117,7 @@ public class TemporalityNormalizerTest {
         MyRecordDAO store = new MyRecordDAO();
         normalizer.normalize(list(rec), store);
 
-        assertEquals(1, store.getUpdated().size());
-        assertEquals(rec, store.getUpdated().get(0));
+        assertTrue(store.getUpdated().isEmpty());
         assertTrue(store.getTerminated().isEmpty());
         assertTrue(store.getCreated().isEmpty());
         assertEquals(T0, rec.getValidFrom());
@@ -131,7 +130,7 @@ public class TemporalityNormalizerTest {
     // ---------------------------------------------------------------------------
 
     /**
-     * Two adjacent non-overlapping records are both written with UPDATE.
+     * Two adjacent non-overlapping records are left unchanged: they are not written.
      */
     @Test
     public void normalizeTwoNonOverlappingRecordsUnchanged() {
@@ -141,20 +140,18 @@ public class TemporalityNormalizerTest {
         MyRecordDAO store = new MyRecordDAO();
         normalizer.normalize(list(a, b), store);
 
-        assertEquals(2, store.getUpdated().size());
-        assertTrue(store.getUpdated().contains(a));
-        assertTrue(store.getUpdated().contains(b));
+        assertTrue(store.getUpdated().isEmpty());
         assertTrue(store.getTerminated().isEmpty());
         assertTrue(store.getCreated().isEmpty());
     }
 
 
     // ---------------------------------------------------------------------------
-    // Overlapping records — higher-priority wins
+    // Overlapping records: higher-priority wins
     // ---------------------------------------------------------------------------
 
     /**
-     * When A and B overlap and B starts later, B is updated unchanged, A is terminated,
+     * When A and B overlap and B starts later, B is kept unchanged (not written), A is terminated,
      * and a trimmed [T0,T1) segment is created.
      */
     @Test
@@ -165,8 +162,7 @@ public class TemporalityNormalizerTest {
         MyRecordDAO store = new MyRecordDAO();
         normalizer.normalize(list(a, b), store);
 
-        assertEquals(1, store.getUpdated().size());
-        assertEquals(Long.valueOf(2L), store.getUpdated().get(0).getPrimaryKey());
+        assertTrue(store.getUpdated().isEmpty());
 
         assertEquals(1, store.getTerminated().size());
         MyRecord terminated = store.getTerminated().get(0);
@@ -206,7 +202,7 @@ public class TemporalityNormalizerTest {
     // ---------------------------------------------------------------------------
 
     /**
-     * With earliest-start-wins priority, A [T0] beats B [T1]: A is updated unchanged, B terminated, no creates.
+     * With earliest-start-wins priority, A [T0] beats B [T1]: A is kept unchanged (not written), B terminated, no creates.
      */
     @Test
     public void normalizeWithCustomPriority() {
@@ -216,8 +212,7 @@ public class TemporalityNormalizerTest {
         MyRecordDAO store = new MyRecordDAO();
         normalizer.normalize(list(a, b), store, TemporalityPriority.<MyRecord>latestStart().reversed());
 
-        assertEquals(1, store.getUpdated().size());
-        assertEquals(Long.valueOf(1L), store.getUpdated().get(0).getPrimaryKey());
+        assertTrue(store.getUpdated().isEmpty());
 
         assertEquals(1, store.getTerminated().size());
         assertEquals(Long.valueOf(2L), store.getTerminated().get(0).getPrimaryKey());
@@ -256,7 +251,7 @@ public class TemporalityNormalizerTest {
         normalizer.normalize(Arrays.asList(noValidFrom, active), store);
 
         assertTrue(store.getTerminated().isEmpty());
-        assertEquals(1, store.getUpdated().size());
+        assertTrue(store.getUpdated().isEmpty());
         assertEquals(T2, noValidFrom.getValidTill());
     }
 
@@ -271,6 +266,9 @@ public class TemporalityNormalizerTest {
         MyRecord a = new MyRecord(1L, KEY, VAL_A, T0, T2);
         MyRecord b = new MyRecord(2L, KEY, VAL_B, T0, T2);
         MyRecordDAO failingStore = new MyRecordDAO() {
+            /**
+             * @see com.github.toolarium.temporality.handler.IDAOService#write(com.github.toolarium.temporality.handler.TemporalityActionType, java.lang.Object)
+             */
             @Override
             public synchronized void write(TemporalityActionType temporalityActionType, MyRecord inputRecord) {
                 if (TemporalityActionType.TERMINATE.equals(temporalityActionType)) {
@@ -307,5 +305,22 @@ public class TemporalityNormalizerTest {
         assertEquals(1, store.getUpdated().size());
         assertEquals(TemporalityHandlerFactory.getInstance().getMaxValidTill(), store.getUpdated().get(0).getValidTill());
         assertEquals(null, open.getValidTill());
+    }
+
+
+    /**
+     * An open-ended record which starts exactly at the maximum validTill is terminated, like one which starts after it.
+     */
+    @Test
+    public void openEndedRecordAtMaxValidTillIsTerminated() {
+        TemporalityHandlerFactory factory = TemporalityHandlerFactory.getInstance();
+        Instant max = factory.getMaxValidTill();
+        MyRecordDAO store = new MyRecordDAO();
+        factory.getTemporalityNormalizer().normalize(list(new MyRecord(1L, KEY, VAL_A, max, null), new MyRecord(2L, KEY, VAL_B, max, max)), store);
+
+        // the second one is terminated already
+        assertEquals(1, store.getTerminated().size());
+        assertEquals(Long.valueOf(1L), store.getTerminated().get(0).getPrimaryKey());
+        assertEquals(max, store.getTerminated().get(0).getValidTill());
     }
 }

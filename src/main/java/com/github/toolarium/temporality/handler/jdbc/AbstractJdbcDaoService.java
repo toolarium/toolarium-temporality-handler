@@ -1,0 +1,459 @@
+/*
+ * AbstractJdbcDaoService.java
+ *
+ * Copyright by toolarium, all rights reserved.
+ */
+package com.github.toolarium.temporality.handler.jdbc;
+
+import com.github.toolarium.temporality.handler.IDAOService;
+import com.github.toolarium.temporality.handler.ITemporalityRecord;
+import com.github.toolarium.temporality.handler.TemporalityActionType;
+import com.github.toolarium.temporality.handler.impl.jdbc.SqlStatement;
+import com.github.toolarium.temporality.handler.impl.jdbc.TemporalityJdbcColumns;
+import com.github.toolarium.temporality.handler.impl.jdbc.TemporalityJdbcDialect;
+import com.github.toolarium.temporality.handler.impl.jdbc.TemporalityJdbcMapping;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
+import java.sql.SQLException;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.List;
+import javax.sql.DataSource;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+
+/**
+ * A JDBC implementation of {@link IDAOService}: the SQL is generated from the {@link TemporalityTable} and
+ * {@link TemporalityColumn} annotations of the record class. A subclass only creates a record from a row, see
+ * {@link #toRecord(ResultSet)}.
+ *
+ * <p><b>Transactions:</b> each method gets a connection from the data source and closes it at the end. The temporality
+ * normalizer and the in-memory temporality handler call several methods for one change; to save them together, the
+ * caller runs them in a transaction, and the data source must hand out the connection of the current transaction (e.g.
+ * a transaction-aware data source). With connections in auto-commit mode each method commits on its own. If
+ * auto-commit is off and there is no transaction which the caller commits, a write is lost without an error.</p>
+ *
+ * <p><b>Records which are not stored:</b> if no row has the primary key of the record, {@code write} inserts the record with this
+ * primary key. Only {@link TemporalityActionType#TERMINATE} fails with a repeatable {@link TemporalityDatabaseException}, so a record
+ * deleted by another transaction does not come back.</p>
+ *
+ * <p><b>Errors:</b> a database error is thrown as {@link TemporalityDatabaseException}.</p>
+ *
+ * <p><b>Concurrency:</b> several threads can share one instance if the data source is thread-safe and the subclass keeps no
+ * changeable state of its own. The DAO does not lock the stored records; the JDBC temporality handler does.</p>
+ *
+ * <p>A record without primary key is inserted and the database generates the primary key; it is not set on the record.</p>
+ *
+ * @param <R> the generic record type.
+ */
+public abstract class AbstractJdbcDaoService<R extends ITemporalityRecord<R, ?, ?>> implements IDAOService<R> {
+    private static final Logger log = LoggerFactory.getLogger(AbstractJdbcDaoService.class);
+    private static final String COMMA = ", ";
+    private static final String EQUALS = " = ";
+    private static final String WHERE = " WHERE ";
+    private static final int DATA_KEY_INDEX = 2;
+    private final DataSource dataSource;
+    private final TemporalityJdbcMapping mapping;
+    private final String tableName;
+    private final int queryTimeoutSeconds;
+    private volatile TemporalityJdbcColumns payloadColumns;
+    private volatile TemporalityJdbcDialect dialect;
+
+
+    /**
+     * Constructor
+     *
+     * @param dataSource the data source
+     * @param recordClass the record class, annotated with {@link TemporalityTable}
+     * @throws IllegalArgumentException if dataSource or recordClass is null, or the annotations of the
+     *         record class are missing or not valid, see {@link TemporalityTable}
+     */
+    protected AbstractJdbcDaoService(DataSource dataSource, Class<R> recordClass) {
+        this(dataSource, recordClass, null);
+    }
+
+
+    /**
+     * Constructor
+     *
+     * @param dataSource the data source
+     * @param recordClass the record class, annotated with {@link TemporalityTable}
+     * @param tableName the table name, null for the one of the {@link TemporalityTable} annotation
+     * @throws IllegalArgumentException if dataSource or recordClass is null, the annotations of the record
+     *         class are missing or not valid (see {@link TemporalityTable}), or the table name is not a valid SQL name
+     */
+    protected AbstractJdbcDaoService(DataSource dataSource, Class<R> recordClass, String tableName) {
+        this(dataSource, recordClass, tableName, null);
+    }
+
+
+    /**
+     * Constructor
+     *
+     * @param dataSource the data source
+     * @param recordClass the record class, annotated with {@link TemporalityTable}
+     * @param tableName the table name, null for the one of the {@link TemporalityTable} annotation
+     * @param queryTimeout the maximum time a statement of this DAO may take, including the wait for a lock (rounded up to
+     *         seconds); null for no timeout. The JDBC temporality handler has its own query timeout
+     * @throws IllegalArgumentException if dataSource or recordClass is null, the annotations of the record
+     *         class are missing or not valid (see {@link TemporalityTable}), the table name is not a valid SQL name, or queryTimeout is zero or negative
+     */
+    protected AbstractJdbcDaoService(DataSource dataSource, Class<R> recordClass, String tableName, Duration queryTimeout) {
+        if (dataSource == null) {
+            throw new IllegalArgumentException("dataSource must not be null");
+        }
+        if (recordClass == null) {
+            throw new IllegalArgumentException("recordClass must not be null");
+        }
+        this.dataSource = dataSource;
+        this.mapping = TemporalityJdbcMapping.of(recordClass).withTableName(tableName);
+        this.tableName = mapping.getTableName();
+        this.queryTimeoutSeconds = SqlStatement.toTimeoutSeconds(queryTimeout);
+    }
+
+
+    /**
+     * Get the table of this DAO. The JDBC temporality handler writes into this table when this DAO is passed to it.
+     *
+     * @return the table name
+     */
+    public final String getTableName() {
+        return tableName;
+    }
+
+
+    /**
+     * Update the record, or insert it if it has no primary key or its primary key is not stored.
+     *
+     * @throws TemporalityDatabaseException in case of a database error, or if a record to terminate is no longer stored
+     * @throws IllegalArgumentException if record is null
+     * @see com.github.toolarium.temporality.handler.IDAOService#write(com.github.toolarium.temporality.handler.TemporalityActionType, java.lang.Object)
+     */
+    @Override
+    public void write(TemporalityActionType temporalityActionType, R record) {
+        checkNotNull("record", record);
+        Object primaryKey = record.getPrimaryKey();
+        try (Connection connection = openConnection()) {
+            if (primaryKey != null) {
+                SqlStatement statement = new SqlStatement().append("UPDATE ").append(tableName).append(" SET ");
+                List<String> columns = getColumns(false);
+                List<Object> values = getValues(connection, record, false);
+                for (int i = 0; i < columns.size(); i++) {
+                    if (i > 0) {
+                        statement.append(COMMA);
+                    }
+                    statement.append(columns.get(i)).append(EQUALS).param(values.get(i));
+                }
+                statement.append(WHERE).append(mapping.getPrimaryKeyColumn()).append(EQUALS).param(primaryKey);
+                if (executeUpdate(connection, statement) > 0) {
+                    return;
+                }
+                if (TemporalityActionType.TERMINATE.equals(temporalityActionType)) {
+                    // an insert would bring back a record which was deleted in the meantime
+                    throw new TemporalityDatabaseException("Could not write the temporality record: the record to terminate is no longer stored in " + tableName, true, null);
+                }
+            }
+
+            // insert, with the primary key if the record has one
+            boolean withPrimaryKey = primaryKey != null;
+            executeUpdate(connection, new SqlStatement().append("INSERT INTO ").append(tableName).append(" (").append(String.join(COMMA, getColumns(withPrimaryKey)))
+                                                       .append(") VALUES (").params(getValues(connection, record, withPrimaryKey)).append(")"));
+        } catch (SQLException e) {
+            throw toException("write", e);
+        }
+    }
+
+
+    /**
+     * @throws TemporalityDatabaseException in case of a database error
+     * @throws IllegalArgumentException if record or its primary key is null
+     * @see com.github.toolarium.temporality.handler.IDAOService#delete(java.lang.Object)
+     */
+    @Override
+    public void delete(R record) {
+        checkNotNull("record", record);
+        checkNotNull("primaryKey of the record", record.getPrimaryKey());
+        try (Connection connection = openConnection()) {
+            executeUpdate(connection, new SqlStatement().append("DELETE FROM ").append(tableName)
+                                                       .append(WHERE).append(mapping.getPrimaryKeyColumn()).append(EQUALS).param(record.getPrimaryKey()));
+        } catch (SQLException e) {
+            throw toException("delete", e);
+        }
+    }
+
+
+    /**
+     * @throws TemporalityDatabaseException in case of a database error
+     * @throws IllegalArgumentException if recordFilter is null
+     * @see com.github.toolarium.temporality.handler.IDAOService#search(java.lang.Object)
+     */
+    @Override
+    public List<R> search(R recordFilter) {
+        return query(recordFilter, null);
+    }
+
+
+    /**
+     * Search the records; if validTillFrom is null, all records of the data key are returned.
+     *
+     * @throws TemporalityDatabaseException in case of a database error
+     * @throws IllegalArgumentException if recordFilter is null
+     * @see com.github.toolarium.temporality.handler.IDAOService#search(java.lang.Object, java.time.Instant)
+     */
+    @Override
+    public List<R> search(R recordFilter, Instant validTillFrom) {
+        return query(recordFilter, validTillFrom);
+    }
+
+
+    /**
+     * The precision of the {@link TemporalityTable} annotation.
+     *
+     * @see com.github.toolarium.temporality.handler.IDAOService#getTimestampPrecision()
+     */
+    @Override
+    public ChronoUnit getTimestampPrecision() {
+        return mapping.getTimestampPrecision();
+    }
+
+
+    /**
+     * Create a record from the current row. The row has the primary key, data key, payload, validFrom and validTill
+     * columns of the {@link TemporalityTable} and {@link TemporalityColumn} annotations.
+     *
+     * @param resultSet the result set, positioned on the row
+     * @return the record
+     * @throws SQLException in case of an error
+     */
+    protected abstract R toRecord(ResultSet resultSet) throws SQLException;
+
+
+    /**
+     * Read a timestamp column as instant.
+     *
+     * @param resultSet the result set
+     * @param column the column
+     * @return the instant, null if the column is null
+     * @throws SQLException in case of an error
+     */
+    protected Instant getInstant(ResultSet resultSet, String column) throws SQLException {
+        OffsetDateTime value = resultSet.getObject(column, OffsetDateTime.class);
+        if (value == null) {
+            return null;
+        }
+        return value.toInstant();
+    }
+
+
+    /**
+     * Reject a null parameter.
+     *
+     * @param name the name of the parameter
+     * @param value the value
+     * @throws IllegalArgumentException if the value is null
+     */
+    private void checkNotNull(String name, Object value) {
+        if (value == null) {
+            throw new IllegalArgumentException(name + " must not be null");
+        }
+    }
+
+
+    /**
+     * Get a connection; the dialect of the database is detected from the first one, to classify its errors.
+     *
+     * @return the connection
+     * @throws SQLException in case of an error
+     */
+    private Connection openConnection() throws SQLException {
+        Connection connection = dataSource.getConnection();
+        if (dialect == null) {
+            try {
+                dialect = TemporalityJdbcDialect.detect(connection);
+            } catch (SQLException | RuntimeException e) {
+                connection.close();
+                throw e;
+            }
+        }
+        return connection;
+    }
+
+
+    /**
+     * Search the records of the data key of the filter.
+     *
+     * @param recordFilter the record filter
+     * @param validTillFrom only records with validTill null or not before it, null for all records
+     * @return the records
+     * @throws TemporalityDatabaseException in case of a database error
+     */
+    private List<R> query(R recordFilter, Instant validTillFrom) {
+        checkNotNull("recordFilter", recordFilter);
+        try (Connection connection = openConnection()) {
+            return query(connection, recordFilter.getDataKey(), validTillFrom);
+        } catch (SQLException e) {
+            throw toException("search", e);
+        }
+    }
+
+
+    /**
+     * Search the records of a data key.
+     *
+     * @param connection the connection
+     * @param dataKey the data key, may be null
+     * @param validTillFrom only records with validTill null or not before it, null for all records
+     * @return the records
+     * @throws SQLException in case of an error
+     */
+    private List<R> query(Connection connection, Object dataKey, Instant validTillFrom) throws SQLException {
+        SqlStatement statement = new SqlStatement().append("SELECT ").append(String.join(COMMA, getColumns(true))).append(" FROM ").append(tableName).append(WHERE);
+        getPayloadColumns(connection).appendDataKeyEquals(statement, mapping.getDataKeyColumns().get(0), dataKey);
+        if (validTillFrom != null) {
+            statement.append(" AND (").append(mapping.getValidTillColumn()).append(" IS NULL OR ").append(mapping.getValidTillColumn()).append(" >= ").param(toJdbcTimestamp(validTillFrom)).append(")");
+        }
+
+        List<R> result = new ArrayList<>();
+        try (PreparedStatement preparedStatement = prepare(connection, statement); ResultSet resultSet = preparedStatement.executeQuery()) {
+            // the data key follows the primary key, see getColumns
+            final ResultSetMetaData metaData = resultSet.getMetaData();
+            final int dataKeyType = metaData.getColumnType(DATA_KEY_INDEX);
+            final String dataKeyTypeName = metaData.getColumnTypeName(DATA_KEY_INDEX);
+            while (resultSet.next()) {
+                // some databases ignore trailing spaces in the comparison: leave out the records of another data key
+                if (TemporalityJdbcColumns.isSameValue(dataKey, resultSet, DATA_KEY_INDEX, dataKeyType, dataKeyTypeName)) {
+                    result.add(toRecord(resultSet));
+                }
+            }
+        }
+        return result;
+    }
+
+
+    /**
+     * Get the columns of a row.
+     *
+     * @param withPrimaryKey true to start with the primary key column
+     * @return the columns
+     */
+    private List<String> getColumns(boolean withPrimaryKey) {
+        List<String> columns = new ArrayList<>();
+        if (withPrimaryKey) {
+            columns.add(mapping.getPrimaryKeyColumn());
+        }
+        columns.addAll(mapping.getDataKeyColumns());
+        columns.addAll(mapping.getPayloadColumns());
+        columns.add(mapping.getValidFromColumn());
+        columns.add(mapping.getValidTillColumn());
+        return columns;
+    }
+
+
+    /**
+     * Get the values of a record, in the order of {@link #getColumns(boolean)}.
+     *
+     * @param connection the connection
+     * @param record the record
+     * @param withPrimaryKey true to start with the primary key
+     * @return the values
+     * @throws SQLException in case of an error
+     */
+    private List<Object> getValues(Connection connection, R record, boolean withPrimaryKey) throws SQLException {
+        List<Object> values = new ArrayList<>();
+        if (withPrimaryKey) {
+            values.add(record.getPrimaryKey());
+        }
+        values.addAll(mapping.getDataKeyValues(record.getDataKey()));
+        values.addAll(getPayloadColumns(connection).toBindValues(mapping.getPayloadValues(record)));
+        values.add(toJdbcTimestamp(record.getValidFrom()));
+        values.add(toJdbcTimestamp(record.getValidTill()));
+        return values;
+    }
+
+
+    /**
+     * Get the payload columns with their types, read once.
+     *
+     * @param connection the connection
+     * @return the payload columns
+     * @throws SQLException in case of an error
+     */
+    private TemporalityJdbcColumns getPayloadColumns(Connection connection) throws SQLException {
+        TemporalityJdbcColumns result = payloadColumns;
+        if (result == null) {
+            result = TemporalityJdbcColumns.read(connection, mapping, tableName, queryTimeoutSeconds);
+            payloadColumns = result;
+        }
+        return result;
+    }
+
+
+    /**
+     * Convert an instant into the JDBC value of a timestamp column, truncated to the precision of the
+     * {@link TemporalityTable} annotation (like the JDBC temporality handler does). An instant after the year 9999 is
+     * replaced by the default maximum validTill, because the databases can not store it.
+     *
+     * @param instant the instant, may be null
+     * @return the JDBC value, null if the instant is null
+     */
+    private Object toJdbcTimestamp(Instant instant) {
+        if (instant == null) {
+            return null;
+        }
+        return mapping.toJdbcTimestamp(TemporalityJdbcMapping.limit(instant).truncatedTo(mapping.getTimestampPrecision()));
+    }
+
+
+    /**
+     * Execute an update statement.
+     *
+     * @param connection the connection
+     * @param statement the statement
+     * @return the number of changed records
+     * @throws SQLException in case of an error
+     */
+    private int executeUpdate(Connection connection, SqlStatement statement) throws SQLException {
+        try (PreparedStatement preparedStatement = prepare(connection, statement)) {
+            return preparedStatement.executeUpdate();
+        }
+    }
+
+
+    /**
+     * Prepare a statement and bind its parameters.
+     *
+     * @param connection the connection
+     * @param statement the statement
+     * @return the prepared statement
+     * @throws SQLException in case of an error
+     */
+    private PreparedStatement prepare(Connection connection, SqlStatement statement) throws SQLException {
+        if (log.isDebugEnabled()) {
+            log.debug("Execute: {}", statement.getSql());
+        }
+        return statement.prepare(connection, queryTimeoutSeconds);
+    }
+
+
+    /**
+     * Convert a database error into an unchecked exception; the column types are read again on the next call.
+     *
+     * @param action the action
+     * @param e the database error
+     * @return the exception
+     */
+    private TemporalityDatabaseException toException(String action, SQLException e) {
+        // the table may have changed: read the column types again
+        payloadColumns = null;
+        if (log.isDebugEnabled()) {
+            log.debug("Could not {} in {}: {}", action, tableName, e.getMessage(), e);
+        }
+        return new TemporalityDatabaseException("Could not " + action + " the temporality record: " + e.getMessage(), TemporalityJdbcDialect.isTemporary(dialect, e), e);
+    }
+}

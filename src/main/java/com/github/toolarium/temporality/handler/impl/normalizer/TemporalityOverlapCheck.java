@@ -16,7 +16,7 @@ import java.util.Objects;
 
 /**
  * Finds records of the same data key whose validities overlap ({@code validFrom <= t < validTill}, records with zero
- * length never overlap). Used to find data which needs a cleanup and to verify a migration.
+ * length never overlap). A record whose validTill is {@code null} is open-ended; a record without validFrom is ignored. Used to find data which needs a cleanup and to verify a migration.
  */
 public final class TemporalityOverlapCheck {
 
@@ -66,14 +66,23 @@ public final class TemporalityOverlapCheck {
         if (a == null || b == null) {
             return false;
         }
-        if (a.getValidFrom() == null || a.getValidTill() == null) {
-            return false;
-        }
-        if (b.getValidFrom() == null || b.getValidTill() == null) {
+        if (a.getValidFrom() == null || b.getValidFrom() == null) {
             return false;
         }
         return Objects.equals(a.getDataKey(), b.getDataKey())
-            && a.getValidFrom().isBefore(a.getValidTill()) && b.getValidFrom().isBefore(b.getValidTill())
-            && a.getValidFrom().isBefore(b.getValidTill()) && b.getValidFrom().isBefore(a.getValidTill());
+            && startsBeforeEnd(a, a) && startsBeforeEnd(b, b) && startsBeforeEnd(a, b) && startsBeforeEnd(b, a);
+    }
+
+
+    /**
+     * Checks if a record starts before the end of another one.
+     *
+     * @param start the record which starts
+     * @param end the record which ends, open-ended if its validTill is null
+     * @param <R> the record type
+     * @return true if it starts before the end
+     */
+    private static <R extends ITemporalityRecord<R, ?, ?>> boolean startsBeforeEnd(R start, R end) {
+        return end.getValidTill() == null || start.getValidFrom().isBefore(end.getValidTill());
     }
 }

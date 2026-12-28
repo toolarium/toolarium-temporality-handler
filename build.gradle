@@ -2,7 +2,7 @@
  * build.gradle
  *
  * Copyright by toolarium-temporality-handler, all rights reserved.
- * MIT License: https://mit-license.org
+ * Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
  */
 apply from: "https://raw.githubusercontent.com/toolarium/common-gradle-build/master/gradle/common.gradle"
 
@@ -16,4 +16,21 @@ dependencies {
     implementation "org.slf4j:slf4j-api:${commonGradleSlf4jApiVersion}"
     testRuntimeOnly "ch.qos.logback:logback-classic:${commonGradleLogbackVersion}"
     testRuntimeOnly "org.junit.platform:junit-platform-commons:1.7.0"
+
+    // jdbc tests (the jdbc handler itself needs only java.sql)
+    testImplementation "com.h2database:h2:2.3.232"
+
+    // Dependencies of the integration tests (src/integration), run them with: cb integration
+    integrationImplementation 'org.testcontainers:testcontainers:1.21.4'
+    integrationImplementation 'org.testcontainers:junit-jupiter:1.21.4'
+    integrationImplementation 'org.testcontainers:postgresql:1.21.4'
+    integrationImplementation 'org.testcontainers:oracle-xe:1.21.4'
+    integrationImplementation 'org.testcontainers:mysql:1.21.4'
+    integrationImplementation 'org.testcontainers:mariadb:1.21.4'
+    integrationImplementation 'org.testcontainers:mssqlserver:1.21.4'
+    integrationImplementation 'org.postgresql:postgresql:42.7.13'
+    integrationImplementation 'com.oracle.database.jdbc:ojdbc11:23.26.3.0.0'
+    integrationImplementation 'com.mysql:mysql-connector-j:9.3.0'
+    integrationImplementation 'org.mariadb.jdbc:mariadb-java-client:3.5.3'
+    integrationImplementation 'com.microsoft.sqlserver:mssql-jdbc:12.10.0.jre11'
 }

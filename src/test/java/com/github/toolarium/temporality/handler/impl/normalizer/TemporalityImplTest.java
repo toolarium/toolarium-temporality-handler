@@ -6,6 +6,7 @@
 package com.github.toolarium.temporality.handler.impl.normalizer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -37,7 +38,7 @@ public class TemporalityImplTest {
 
 
     // ---------------------------------------------------------------------------
-    // TemporalityOverlapCheck — argument validation
+    // TemporalityOverlapCheck: argument validation
     // ---------------------------------------------------------------------------
 
     /**
@@ -50,16 +51,16 @@ public class TemporalityImplTest {
 
 
     // ---------------------------------------------------------------------------
-    // TemporalityOverlapCheck — no overlap
+    // TemporalityOverlapCheck: no overlap
     // ---------------------------------------------------------------------------
 
     /**
-     * Adjacent (touching) records do not overlap.
+     * Records with a gap between them do not overlap.
      */
     @Test
     public void findOverlapsNoOverlap() {
         MyRecord a = new MyRecord(1L, KEY, VAL_A, T0, T1);
-        MyRecord b = new MyRecord(2L, KEY, VAL_B, T1, T2);
+        MyRecord b = new MyRecord(2L, KEY, VAL_B, T2, T3);
         assertTrue(TemporalityOverlapCheck.findOverlaps(list(a, b)).isEmpty());
     }
 
@@ -76,7 +77,7 @@ public class TemporalityImplTest {
 
 
     // ---------------------------------------------------------------------------
-    // TemporalityOverlapCheck — with overlap
+    // TemporalityOverlapCheck: with overlap
     // ---------------------------------------------------------------------------
 
     /**
@@ -88,6 +89,8 @@ public class TemporalityImplTest {
         MyRecord b = new MyRecord(2L, KEY, VAL_B, T1, T3);
         List<Map.Entry<MyRecord, MyRecord>> overlaps = TemporalityOverlapCheck.findOverlaps(list(a, b));
         assertEquals(1, overlaps.size());
+        assertSame(a, overlaps.get(0).getKey());
+        assertSame(b, overlaps.get(0).getValue());
     }
 
 
@@ -99,6 +102,20 @@ public class TemporalityImplTest {
         MyRecord a = new MyRecord(1L, KEY, VAL_A, T0, T2);
         MyRecord b = new MyRecord(2L, KEY, VAL_B, T1, T1);
         assertTrue(TemporalityOverlapCheck.findOverlaps(list(a, b)).isEmpty());
+    }
+
+
+    /**
+     * An open-ended record (validTill null) overlaps with every record which ends after its start, not with an earlier one or a
+     * record without validFrom.
+     */
+    @Test
+    public void findOverlapsOpenEndedRecord() {
+        MyRecord open = new MyRecord(1L, KEY, VAL_A, T1, null);
+        assertEquals(1, TemporalityOverlapCheck.findOverlaps(list(open, new MyRecord(2L, KEY, VAL_B, T2, T3))).size());
+        assertEquals(1, TemporalityOverlapCheck.findOverlaps(list(new MyRecord(2L, KEY, VAL_B, T2, null), open)).size());
+        assertTrue(TemporalityOverlapCheck.findOverlaps(list(open, new MyRecord(2L, KEY, VAL_B, T0, T1))).isEmpty());
+        assertTrue(TemporalityOverlapCheck.findOverlaps(list(open, new MyRecord(2L, KEY, VAL_B, null, null))).isEmpty());
     }
 
 
@@ -115,7 +132,7 @@ public class TemporalityImplTest {
 
 
     // ---------------------------------------------------------------------------
-    // TemporalityTimeline — argument validation
+    // TemporalityTimeline: argument validation
     // ---------------------------------------------------------------------------
 
     /**
@@ -139,7 +156,7 @@ public class TemporalityImplTest {
 
 
     // ---------------------------------------------------------------------------
-    // TemporalityTimeline — basic scenarios
+    // TemporalityTimeline: basic scenarios
     // ---------------------------------------------------------------------------
 
     /**
@@ -174,7 +191,7 @@ public class TemporalityImplTest {
         MyRecord a = new MyRecord(1L, KEY, VAL_A, T0, T1);
         MyRecord b = new MyRecord(2L, KEY, VAL_B, T1, T2);
         List<MyRecord> result = TemporalityTimeline.compute(list(a, b), TemporalityPriority.latestStart());
-        assertEquals(2, result.size());
+        assertEquals(Arrays.asList(a, b), result);
     }
 
 
@@ -217,7 +234,7 @@ public class TemporalityImplTest {
 
 
     // ---------------------------------------------------------------------------
-    // TemporalityPriority — argument validation
+    // TemporalityPriority: argument validation
     // ---------------------------------------------------------------------------
 
     /**
@@ -261,6 +278,23 @@ public class TemporalityImplTest {
 
 
     /**
+     * Groups are ordered by the start of their currently valid record; a record with validTill null is open-ended. Groups
+     * with only ended, zero-length or future records come last, ordered by the tie-breaker.
+     */
+    @Test
+    public void groupsByCurrentStartOrder() {
+        List<MyRecord> records = Arrays.asList(new MyRecord(1L, "early", VAL_A, T0, T3),
+                                               new MyRecord(2L, "open", VAL_A, T1, null),
+                                               new MyRecord(3L, "future", VAL_A, T3, null),
+                                               new MyRecord(4L, "ended", VAL_A, T0, T2),
+                                               new MyRecord(5L, "empty", VAL_A, T2, T2));
+        List<String> groups = Arrays.asList("future", "ended", "early", "open", "empty");
+        groups.sort(TemporalityPriority.groupsByCurrentStart(records, MyRecord::getDataKey, T2, Comparator.<String>naturalOrder()));
+        assertEquals(Arrays.asList("open", "early", "empty", "ended", "future"), groups);
+    }
+
+
+    /**
      * Null group function in byGroup must throw.
      */
     @Test
@@ -281,7 +315,7 @@ public class TemporalityImplTest {
 
 
     // ---------------------------------------------------------------------------
-    // TemporalityPriority — latestStart
+    // TemporalityPriority: latestStart
     // ---------------------------------------------------------------------------
 
     /**
@@ -316,7 +350,7 @@ public class TemporalityImplTest {
 
 
     // ---------------------------------------------------------------------------
-    // TemporalityTimeline — equivalence with the straightforward algorithm
+    // TemporalityTimeline: equivalence with the straightforward algorithm
     // ---------------------------------------------------------------------------
 
     /**

@@ -5,6 +5,8 @@
  */
 package com.github.toolarium.temporality.handler;
 
+import com.github.toolarium.temporality.handler.jdbc.TemporalityColumn;
+import com.github.toolarium.temporality.handler.jdbc.TemporalityTable;
 import java.time.Instant;
 import java.util.Objects;
 
@@ -14,9 +16,11 @@ import java.util.Objects;
  *
  * @author patrick
  */
+@TemporalityTable(value = "my_record", lockTable = "my_record_key")
 public class MyRecord implements ITemporalityRecord<MyRecord, Long, String>, Cloneable {
     private Long primaryKey;
     private String key;
+    @TemporalityColumn("payload")
     private String value;
     private Instant validFrom;
     private Instant validTill;

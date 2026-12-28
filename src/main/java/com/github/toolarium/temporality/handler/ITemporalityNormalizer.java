@@ -10,13 +10,18 @@ import java.util.List;
 
 
 /**
- * Reconciles the records of <b>one data key</b> with the consistent timeline: records whose
- * validity matches the timeline exactly are kept (updated), records replaced by a higher-priority
- * overlapping record are terminated ({@code validTill} set to {@code validFrom}), and new trimmed
- * segments produced by the timeline are inserted.
+ * Removes the overlaps between the stored records of <b>one data key</b>: at each point in time only the record with the highest
+ * priority stays valid. A record without such an overlap is kept. A record which is covered completely or partly by a record with a
+ * higher priority is terminated ({@code validTill} set to {@code validFrom}), and the periods it keeps are inserted as new records.
+ *
+ * <p>A record without {@code validFrom} is ignored and stays as it is.</p>
  *
  * <p><b>Input records are not modified:</b> terminated and capped records are written as copies, so the
  * caller's objects stay unchanged and a retry after a failed DAO write sees the original state.</p>
+ *
+ * <p><b>Transaction:</b> call it in a transaction. The replaced records are terminated before the periods they keep are
+ * inserted. Without a transaction, a failure in between loses these periods: loading the records again and repeating the call does
+ * not bring them back.</p>
  *
  * <p><b>Open-ended records:</b> like the temporality handler, a record whose {@code validTill} is {@code null}
  * or after the canonical maximum validTill is treated as ending at that maximum; if it is kept, it is
@@ -24,8 +29,8 @@ import java.util.List;
  *
  * <p>Input records are expected to carry a non-null primary key (i.e. they already exist in the store).
  * Records with a {@code null} primary key are never updated or terminated themselves, but they still take
- * part in the timeline: they can replace other records, and every segment they win is inserted as a new
- * record ({@link com.github.toolarium.temporality.handler.TemporalityActionType#CREATE}).</p>
+ * part in the timeline: they can replace other records, and each period in which they have the highest
+ * priority is inserted as a new record ({@link com.github.toolarium.temporality.handler.TemporalityActionType#CREATE}).</p>
  */
 public interface ITemporalityNormalizer {
 
@@ -35,9 +40,10 @@ public interface ITemporalityNormalizer {
      * <ol>
      *   <li>Computes the timeline.</li>
      *   <li>Asserts that the timeline has no overlaps, before any DAO write.</li>
-     *   <li>Updates every record that survived unchanged ({@link com.github.toolarium.temporality.handler.TemporalityActionType#UPDATE}).</li>
-     *   <li>Terminates every record that was replaced ({@link com.github.toolarium.temporality.handler.TemporalityActionType#TERMINATE}, {@code validTill = validFrom}).</li>
-     *   <li>Inserts every new trimmed segment ({@link com.github.toolarium.temporality.handler.TemporalityActionType#CREATE}).</li>
+     *   <li>Keeps every record that survived unchanged. Only a record whose {@code validTill} was open-ended or after the maximum is written, with
+     *       the maximum as {@code validTill} ({@link com.github.toolarium.temporality.handler.TemporalityActionType#UPDATE}).</li>
+     *   <li>Terminates every record which is covered completely or partly by a record with a higher priority ({@link com.github.toolarium.temporality.handler.TemporalityActionType#TERMINATE}, {@code validTill = validFrom}).</li>
+     *   <li>Inserts the periods which the terminated records keep ({@link com.github.toolarium.temporality.handler.TemporalityActionType#CREATE}).</li>
      * </ol>
      *
      * @param records the records of one data key
@@ -57,9 +63,10 @@ public interface ITemporalityNormalizer {
      * <ol>
      *   <li>Computes the timeline.</li>
      *   <li>Asserts that the timeline has no overlaps, before any DAO write.</li>
-     *   <li>Updates every record that survived unchanged ({@link com.github.toolarium.temporality.handler.TemporalityActionType#UPDATE}).</li>
-     *   <li>Terminates every record that was replaced ({@link com.github.toolarium.temporality.handler.TemporalityActionType#TERMINATE}, {@code validTill = validFrom}).</li>
-     *   <li>Inserts every new trimmed segment ({@link com.github.toolarium.temporality.handler.TemporalityActionType#CREATE}).</li>
+     *   <li>Keeps every record that survived unchanged. Only a record whose {@code validTill} was open-ended or after the maximum is written, with
+     *       the maximum as {@code validTill} ({@link com.github.toolarium.temporality.handler.TemporalityActionType#UPDATE}).</li>
+     *   <li>Terminates every record which is covered completely or partly by a record with a higher priority ({@link com.github.toolarium.temporality.handler.TemporalityActionType#TERMINATE}, {@code validTill = validFrom}).</li>
+     *   <li>Inserts the periods which the terminated records keep ({@link com.github.toolarium.temporality.handler.TemporalityActionType#CREATE}).</li>
      * </ol>
      *
      * @param records the records of one data key

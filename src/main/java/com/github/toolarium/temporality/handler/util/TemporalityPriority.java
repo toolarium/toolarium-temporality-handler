@@ -43,7 +43,8 @@ public final class TemporalityPriority {
 
     /**
      * Orders groups (e.g. duplicate configurations) by the start of their currently valid record, the most recent
-     * first; a group without currently valid record comes after all groups with one. Future records do not count.
+     * first; a group without currently valid record comes after all groups with one. Future records do not count. A record
+     * with validTill {@code null} is open-ended.
      *
      * @param records the records of all groups
      * @param group the group of a record
@@ -70,9 +71,9 @@ public final class TemporalityPriority {
 
         Map<G, Instant> currentStart = new HashMap<>();
         for (R record : records) {
-            boolean currentlyValid = record.getValidFrom() != null && record.getValidTill() != null
-                && record.getValidFrom().isBefore(record.getValidTill())
-                && !record.getValidFrom().isAfter(now) && record.getValidTill().isAfter(now);
+            // validTill null is open-ended; validFrom <= now < validTill also excludes records with zero length
+            boolean currentlyValid = record.getValidFrom() != null && !record.getValidFrom().isAfter(now)
+                && (record.getValidTill() == null || record.getValidTill().isAfter(now));
             if (currentlyValid) {
                 currentStart.merge(group.apply(record), record.getValidFrom(), (a, b) -> {
                     if (a.isAfter(b)) {

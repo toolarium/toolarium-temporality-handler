@@ -5,7 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [ 1.1.3 ] - 2026-12-19
+## [ 1.2.0 ] - 2026-12-25
+### Added
+- JDBC handler which works directly in the database: `TemporalityHandlerFactory.getTemporalityJdbcHandler(DataSource)`, for PostgreSQL, Oracle, MySQL, MariaDB, SQL Server and H2.
+- `@TemporalityTable` and `@TemporalityColumn` describe the table of a record class; `AbstractJdbcDaoService` is a ready-made DAO based on them.
+- Optional query timeout for the JDBC handler and DAO (default none).
+- Optional lock table for concurrent writes, set with `@TemporalityTable(lockTable = "...")` (default none).
+- `TemporalityDatabaseException` for database errors of the JDBC handler and DAO; `isRepeatable()` tells whether repeating the change can help.
+- Optional `IDAOService.getTimestampPrecision()` (default `NANOS`); override it if your storage is less precise.
+- The library is the Java module `com.github.toolarium.temporality.handler`.
+
+### Changed
+- The normalizer no longer writes unchanged records.
+- New records are always saved with a new primary key. If you assign primary keys yourself, do it in the DAO.
+- On the module path, the `impl` classes are no longer accessible; use `TemporalityHandlerFactory` and `ITemporalityHandler.DEFAULT_MAX_VALID_TILL`.
+
+### Fixed
+- Writing a loaded record again with a changed `validFrom` could overwrite its history.
+- Stored records without `validFrom` were deleted or shortened by a write.
+- A new record was stored several times if stored records with the same `validFrom` already overlapped; now it is stored once, and only the record which ends last keeps its rest.
+- `TemporalityPriority.groupsByCurrentStart` ignored open-ended records.
+- The normalizer left an open-ended record which starts exactly at the maximum `validTill` open; now it is terminated.
 
 ## [ 1.1.2 ] - 2026-12-19
 ### Added
@@ -61,7 +81,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Fixed `writeTemporlityRecord` dropping the remainder of an existing record when the new record has the same `validFrom` but an earlier `validTill` (Case H). The part of the existing record after the new record's `validTill` is now preserved as a separate entry, consistent with the split behaviour applied in Case F.
-- Fixed `isMaxInstant` using `getDayOfYear()` (returns 1–366, never reached 9999 — dead code) instead of `getYear()`; also replaced `ZoneId.systemDefault()` with `ZoneOffset.UTC` to make the check timezone-independent.
+- Fixed `isMaxInstant` using `getDayOfYear()` (returns 1 to 366, never reached 9999, so it was dead code) instead of `getYear()`; also replaced `ZoneId.systemDefault()` with `ZoneOffset.UTC` to make the check timezone-independent.
 - Fixed `TemporalityHandlerFactory.getInstance()` race condition: non-volatile static field could allow two threads to each create a separate factory instance on first access. Replaced with an initialization-on-demand holder.
 - Fixed `ThreadLocal` memory leak in `TemporalityHandlerFactory`: handler instances were never removed in thread-pool environments. Replaced with a single shared handler instance (`TemporalityHandlerImpl` is stateless).
 - Fixed `readTemporalityRecordList` silently treating a DAO `search()` failure as "no records found", which caused a ghost `CREATE` instead of propagating the error. Exception is now re-thrown after logging.

@@ -6,6 +6,7 @@
 package com.github.toolarium.temporality.handler;
 
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 
 
@@ -65,5 +66,17 @@ public interface IDAOService<R> {
      */
     default List<R> search(R recordFilter, Instant validTillFrom) {
         return search(recordFilter);
+    }
+
+
+    /**
+     * Get the precision in which the storage keeps {@code validFrom} and {@code validTill}. The temporality handler truncates
+     * a new record to it before it compares the record with the stored records. Override it if the storage keeps less than
+     * nanoseconds (e.g. {@link ChronoUnit#MICROS}); otherwise writing the same record again is not recognised as unchanged.
+     *
+     * @return the precision, at most {@link ChronoUnit#DAYS}; the default is {@link ChronoUnit#NANOS} (nothing is truncated)
+     */
+    default ChronoUnit getTimestampPrecision() {
+        return ChronoUnit.NANOS;
     }
 }

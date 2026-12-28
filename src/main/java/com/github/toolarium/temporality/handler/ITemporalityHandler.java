@@ -5,6 +5,7 @@
  */
 package com.github.toolarium.temporality.handler;
 
+import java.time.Instant;
 
 /**
  * Defines the temporality handler interface.
@@ -21,6 +22,12 @@ package com.github.toolarium.temporality.handler;
  * </ul>
  */
 public interface ITemporalityHandler {
+    /**
+     * The default canonical maximum validTill: 9999-12-31T12:00:00Z. The current value is
+     * {@code TemporalityHandlerFactory.getMaxValidTill()}.
+     */
+    Instant DEFAULT_MAX_VALID_TILL = Instant.parse("9999-12-31T12:00:00Z");
+
 
     /**
      * Writes a temporality record and handling behavior.

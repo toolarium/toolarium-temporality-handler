@@ -9,8 +9,10 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicLong;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -20,6 +22,7 @@ import org.slf4j.LoggerFactory;
  */
 public class MyRecordDAO implements IDAOService<MyRecord> {
     private static final Logger log = LoggerFactory.getLogger(MyRecordDAO.class);
+    private final AtomicLong primaryKeySequence = new AtomicLong();
     private Map<String, List<MyRecord>> data;
     private List<MyRecord> updated;
     private List<MyRecord> terminated;
@@ -50,15 +53,16 @@ public class MyRecordDAO implements IDAOService<MyRecord> {
         }
 
         boolean replace = false;
-        MyRecord record = inputRecord;
+        MyRecord record = inputRecord.clone(); // like a database: later changes of the object are not stored
         if (record.getPrimaryKey() == null) {
-            record = inputRecord.clone();
-            record.setPrimaryKey(new RandomGenerator().getRandomNumber(100000, false));
+            record.setPrimaryKey(primaryKeySequence.incrementAndGet());
         } else {
             for (int i = 0; i < recordList.size() && !replace; i++) {
-                if (recordList.get(i).getPrimaryKey() != null && record.getPrimaryKey() != null && recordList.get(i).getPrimaryKey() == record.getPrimaryKey()) {
+                if (recordList.get(i).getPrimaryKey() != null && record.getPrimaryKey() != null && Objects.equals(recordList.get(i).getPrimaryKey(), record.getPrimaryKey())) {
                     replace = true;
-                    log.debug("Replace record: " + record);
+                    if (log.isDebugEnabled()) {
+                        log.debug("Replace record: {}", record);
+                    }
                     recordList.set(i, record);
                     break;
                 }
@@ -66,7 +70,9 @@ public class MyRecordDAO implements IDAOService<MyRecord> {
         }
 
         if (!replace) {
-            log.debug("Write record: " + record);
+            if (log.isDebugEnabled()) {
+                log.debug("Write record: {}", record);
+            }
             recordList.add(record);
         }
 
@@ -87,14 +93,16 @@ public class MyRecordDAO implements IDAOService<MyRecord> {
      */
     @Override
     public synchronized void delete(MyRecord record) {
-        log.debug("Delete record: " + record.getDataKey() + " (" + record.getPrimaryKey() + ")");
+        if (log.isDebugEnabled()) {
+            log.debug("Delete record: {} ({})", record.getDataKey(), record.getPrimaryKey());
+        }
         String key = record.getDataKey();
         List<MyRecord> recordList = data.get(key);
         List<MyRecord> newRecordList = new ArrayList<MyRecord>();
         if (recordList != null) {
             for (Iterator<MyRecord> it = recordList.iterator(); it.hasNext();) {
                 MyRecord r = it.next();
-                if (r.getPrimaryKey() != record.getPrimaryKey()) {
+                if (!Objects.equals(r.getPrimaryKey(), record.getPrimaryKey())) {
                     newRecordList.add(r);
                 }
             }
@@ -115,13 +123,24 @@ public class MyRecordDAO implements IDAOService<MyRecord> {
         String key = recordFilter.getDataKey();
         List<MyRecord> recordList = data.get(key);
 
-        if (recordList == null) {
-            log.debug("Search " + key + " (#0)");
-        } else {
-            log.debug("Search " + key + " (#" + recordList.size() + ")");
+        if (log.isDebugEnabled()) {
+            if (recordList == null) {
+                log.debug("Search {} (#0)", key);
+            } else {
+                log.debug("Search {} (#{})", key, recordList.size());
+            }
         }
 
-        return recordList;
+        if (recordList == null) {
+            return null;
+        }
+
+        // copies, like a database: a change is only stored with write
+        List<MyRecord> result = new ArrayList<MyRecord>();
+        for (MyRecord record : recordList) {
+            result.add(record.clone());
+        }
+        return result;
     }
 
 

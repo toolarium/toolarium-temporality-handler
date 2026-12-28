@@ -6,16 +6,18 @@
 package com.github.toolarium.temporality.handler.impl.normalizer;
 
 import com.github.toolarium.temporality.handler.IDAOService;
+import com.github.toolarium.temporality.handler.ITemporalityHandler;
 import com.github.toolarium.temporality.handler.ITemporalityNormalizer;
 import com.github.toolarium.temporality.handler.ITemporalityRecord;
 import com.github.toolarium.temporality.handler.TemporalityActionType;
-import com.github.toolarium.temporality.handler.impl.TemporalityHandlerImpl;
 import com.github.toolarium.temporality.handler.util.TemporalityPriority;
 import java.time.Instant;
 import java.util.AbstractMap;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -31,10 +33,10 @@ public final class TemporalityNormalizerImpl implements ITemporalityNormalizer {
 
 
     /**
-     * Constructor, using the default maximum validTill ({@link TemporalityHandlerImpl#DEFAULT_MAX_VALID_TILL}).
+     * Constructor, using the default maximum validTill ({@link ITemporalityHandler#DEFAULT_MAX_VALID_TILL}).
      */
     public TemporalityNormalizerImpl() {
-        this(() -> TemporalityHandlerImpl.DEFAULT_MAX_VALID_TILL);
+        this(() -> ITemporalityHandler.DEFAULT_MAX_VALID_TILL);
     }
 
 
@@ -89,11 +91,13 @@ public final class TemporalityNormalizerImpl implements ITemporalityNormalizer {
         // after the maximum is treated as ending at the maximum, like the temporality handler does.
         Instant maxValidTill = maxValidTillSupplier.get();
         List<R> working = new ArrayList<>(records.size());
+        Set<R> cappedRecords = Collections.newSetFromMap(new IdentityHashMap<>());
         for (R record : records) {
             if (record.getValidTill() == null || record.getValidTill().isAfter(maxValidTill)) {
                 R capped = record.clone();
                 capped.setValidTill(maxValidTill);
                 working.add(capped);
+                cappedRecords.add(capped);
             } else {
                 working.add(record);
             }
@@ -115,18 +119,21 @@ public final class TemporalityNormalizerImpl implements ITemporalityNormalizer {
             }
         }
 
-        // Update unchanged records; terminate replaced records.
+        // Update kept records only if their validTill was capped (a copy); terminate replaced records.
         for (R record : working) {
             if (record.getPrimaryKey() == null) {
                 continue;
             }
             if (keptKeys.contains(record.getPrimaryKey())) {
-                daoService.write(TemporalityActionType.UPDATE, record);
+                if (cappedRecords.contains(record)) {
+                    daoService.write(TemporalityActionType.UPDATE, record);
+                }
             } else if (record.getValidFrom() == null) {
                 // incomplete record: terminating would set validTill to null and lose it, keep it untouched
                 continue;
-            } else if (record.getValidFrom().equals(record.getValidTill())) {
-                // already terminated (validTill == validFrom): terminating again would change nothing
+            } else if (record.getValidFrom().equals(record.getValidTill()) && !cappedRecords.contains(record)) {
+                // already terminated (validTill == validFrom): terminating again would change nothing; a capped record is stored
+                // with another validTill, so it must be terminated
                 continue;
             } else {
                 // terminate a copy: the input record stays unchanged, so a retry after a failed write sees the original
