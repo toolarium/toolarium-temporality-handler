@@ -64,6 +64,12 @@ public enum TemporalityJdbcDialect {
     private static final Set<Integer> ORACLE_OVERLOAD = Set.of(18, 20, 12516, 12519, 12520);
     // Azure SQL: service busy, database not available at the moment, limit of workers or sessions
     private static final int AZURE_REQUEST_FAILED = 40197;
+    // SQL Server: no memory for a query (701, 8651) or for locks (1204), timeout while waiting for memory (8645)
+    private static final Set<Integer> SQL_SERVER_MEMORY = Set.of(701, 1204, 8645, 8651);
+    // PostgreSQL: out of memory (also of the memory for locks), too many connections
+    private static final Set<String> POSTGRESQL_OVERLOAD = Set.of("53200", "53300");
+    // MySQL and MariaDB: no memory for locks
+    private static final int MYSQL_LOCK_TABLE_FULL = 1206;
     private static final Set<Integer> SQL_SERVER_OVERLOAD = Set.of(10928, 10929, AZURE_REQUEST_FAILED, 40501, 40613, 49918, 49919, 49920);
 
 
@@ -336,6 +342,22 @@ public enum TemporalityJdbcDialect {
 
 
     /**
+     * Tells whether a constraint of the table rejected the data, e.g. a unique or a foreign key: the SQL state has the class 23. It says
+     * nothing about a changed table. A database can report some constraints with another SQL state; they are not recognised.
+     *
+     * @param e the error
+     * @return true for a violated constraint
+     * @throws IllegalArgumentException if e is null
+     */
+    public static boolean isConstraintViolation(SQLException e) {
+        if (e == null) {
+            throw new IllegalArgumentException("e must not be null");
+        }
+        return e.getSQLState() != null && e.getSQLState().startsWith("23");
+    }
+
+
+    /**
      * Tells whether an error is temporary, so the same change can succeed when it is repeated in a new transaction: a
      * conflict with another transaction, a timeout, a lost connection, or an overloaded database (e.g. too many connections).
      *
@@ -407,7 +429,10 @@ public enum TemporalityJdbcDialect {
         if (ORACLE.equals(dialect) || (dialect == null && String.valueOf(e.getMessage()).contains("ORA-"))) {
             return ORACLE_OVERLOAD.contains(code);
         }
-        if ((dialect == null || POSTGRESQL.equals(dialect)) && "53300".equals(e.getSQLState())) {
+        if ((dialect == null || POSTGRESQL.equals(dialect)) && POSTGRESQL_OVERLOAD.contains(String.valueOf(e.getSQLState()))) {
+            return true;
+        }
+        if ((MYSQL.equals(dialect) && code == MYSQL_LOCK_TABLE_FULL) || (SQL_SERVER.equals(dialect) && SQL_SERVER_MEMORY.contains(code))) {
             return true;
         }
         if ((dialect == null || MYSQL.equals(dialect)) && "42000".equals(e.getSQLState()) && (code == 1203 || code == 1226)) {

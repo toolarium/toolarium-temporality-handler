@@ -130,6 +130,26 @@ public class TemporalityTimelineTest {
 
 
     /**
+     * With a maximum, the check stops early: 10,000 open-ended records would have about 50 million pairs.
+     */
+    @Test
+    public void findOverlapsWithMaximum() {
+        List<MyRecord> records = new ArrayList<>();
+        for (int i = 0; i < 10000; i++) {
+            records.add(new MyRecord((long) i, KEY, VAL_A, T0.plusSeconds(i), null));
+        }
+        List<Map.Entry<MyRecord, MyRecord>> overlaps = TemporalityOverlapCheck.findOverlaps(records, 5);
+        assertEquals(5, overlaps.size());
+        for (Map.Entry<MyRecord, MyRecord> pair : overlaps) {
+            assertTrue(TemporalityOverlapCheck.overlap(pair.getKey(), pair.getValue()));
+        }
+        assertEquals(1, TemporalityOverlapCheck.findOverlaps(records.subList(0, 2), 5).size());
+        assertNullRejected(RECORDS, () -> TemporalityOverlapCheck.findOverlaps(null, 5));
+        assertThrows(IllegalArgumentException.class, () -> TemporalityOverlapCheck.findOverlaps(records, 0));
+    }
+
+
+    /**
      * Records with a gap between them do not overlap.
      */
     @Test

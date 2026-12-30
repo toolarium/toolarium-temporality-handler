@@ -147,13 +147,14 @@ public final class TemporalityNormalizerImpl implements ITemporalityNormalizer {
         }
 
         // Update kept records only if their validTill was capped (a copy); terminate replaced records.
+        final List<Map.Entry<TemporalityActionType, R>> changes = new ArrayList<>();
         for (R record : working) {
             if (record.getPrimaryKey() == null) {
                 continue;
             }
             if (keptKeys.contains(TemporalityKeys.toComparable(record.getPrimaryKey()))) {
                 if (cappedRecords.contains(record)) {
-                    daoService.write(TemporalityActionType.UPDATE, record);
+                    changes.add(Map.entry(TemporalityActionType.UPDATE, record));
                 }
             } else if (record.getValidFrom() == null) {
                 // incomplete record: terminating would set validTill to null and lose it, keep it untouched
@@ -166,15 +167,37 @@ public final class TemporalityNormalizerImpl implements ITemporalityNormalizer {
                 // terminate a copy: the input record stays unchanged, so a retry after a failed write sees the original
                 R terminated = record.clone();
                 terminated.setValidTill(terminated.getValidFrom());
-                daoService.write(TemporalityActionType.TERMINATE, terminated);
+                changes.add(Map.entry(TemporalityActionType.TERMINATE, terminated));
             }
         }
 
         // Insert new trimmed segments that have no primary key.
         for (R segment : timeline) {
             if (segment.getPrimaryKey() == null) {
-                daoService.write(TemporalityActionType.CREATE, segment);
+                changes.add(Map.entry(TemporalityActionType.CREATE, segment));
             }
+        }
+        writeChanges(changes, daoService);
+    }
+
+
+    /**
+     * Write the changes in their order; consecutive changes with the same action type are passed together to the DAO.
+     *
+     * @param changes the changes
+     * @param daoService the DAO
+     * @param <R> the record type
+     */
+    private static <R> void writeChanges(List<Map.Entry<TemporalityActionType, R>> changes, IDAOService<R> daoService) {
+        int index = 0;
+        while (index < changes.size()) {
+            final TemporalityActionType actionType = changes.get(index).getKey();
+            List<R> records = new ArrayList<>();
+            while (index < changes.size() && actionType.equals(changes.get(index).getKey())) {
+                records.add(changes.get(index).getValue());
+                index++;
+            }
+            daoService.write(actionType, records);
         }
     }
 

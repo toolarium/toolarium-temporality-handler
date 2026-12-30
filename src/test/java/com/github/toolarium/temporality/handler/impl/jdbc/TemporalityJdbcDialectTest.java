@@ -67,6 +67,14 @@ public class TemporalityJdbcDialectTest {
         for (TemporalityJdbcDialect dialect : new TemporalityJdbcDialect[] {null, TemporalityJdbcDialect.SQL_SERVER}) {
             assertTrue(TemporalityJdbcDialect.isTemporary(dialect, new SQLException("service is busy", "S0001", 40501)));
         }
+        // no memory, e.g. for locks
+        assertTrue(TemporalityJdbcDialect.isTemporary(TemporalityJdbcDialect.POSTGRESQL, new SQLException("out of shared memory", "53200")));
+        assertTrue(TemporalityJdbcDialect.isTemporary(TemporalityJdbcDialect.MYSQL, new SQLException("lock table full", "HY000", 1206)));
+        assertFalse(TemporalityJdbcDialect.isTemporary(TemporalityJdbcDialect.SQL_SERVER, new SQLException("other", "S0001", 1206)));
+        for (int code : new int[] {701, 1204, 8645, 8651}) {
+            assertTrue(TemporalityJdbcDialect.isTemporary(TemporalityJdbcDialect.SQL_SERVER, new SQLException("no memory", "S0001", code)));
+            assertFalse(TemporalityJdbcDialect.isTemporary(TemporalityJdbcDialect.MYSQL, new SQLException("other", "HY000", code)));
+        }
         assertTrue(TemporalityJdbcDialect.isTemporary(TemporalityJdbcDialect.STANDARD, new SQLException("connection broken", "90067", 90067)));
         assertFalse(TemporalityJdbcDialect.isTemporary(TemporalityJdbcDialect.STANDARD, new SQLException("other", "HY000", 40501)));
     }

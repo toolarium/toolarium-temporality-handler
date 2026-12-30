@@ -12,11 +12,14 @@ import com.github.toolarium.temporality.handler.impl.jdbc.SqlStatement;
 import com.github.toolarium.temporality.handler.impl.jdbc.TemporalityJdbcColumns;
 import com.github.toolarium.temporality.handler.impl.jdbc.TemporalityJdbcDialect;
 import com.github.toolarium.temporality.handler.impl.jdbc.TemporalityJdbcMapping;
+import java.sql.BatchUpdateException;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.SQLRecoverableException;
+import java.sql.SQLTransientException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -49,6 +52,9 @@ import org.slf4j.LoggerFactory;
  *
  * <p>A record without primary key is inserted and the database generates the primary key; it is not set on the record.</p>
  *
+ * <p><b>Many records:</b> the temporality normalizer writes with {@link #write(TemporalityActionType, List)}, which does not call
+ * the {@code write} of a single record. If a subclass overrides one of them, e.g. for an audit log, it must override both.</p>
+ *
  * @param <R> the generic record type.
  */
 public abstract class AbstractJdbcDaoService<R extends ITemporalityRecord<R, ?, ?>> implements IDAOService<R> {
@@ -56,7 +62,9 @@ public abstract class AbstractJdbcDaoService<R extends ITemporalityRecord<R, ?, 
     private static final String COMMA = ", ";
     private static final String EQUALS = " = ";
     private static final String WHERE = " WHERE ";
+    private static final String WRITTEN = "written";
     private static final int DATA_KEY_INDEX = 2;
+    private static final int MAX_BATCH_SIZE = 500;
     private final DataSource dataSource;
     private final TemporalityJdbcMapping mapping;
     private final String tableName;
@@ -131,7 +139,7 @@ public abstract class AbstractJdbcDaoService<R extends ITemporalityRecord<R, ?, 
      * Update the record, or insert it if it has no primary key or its primary key is not stored.
      *
      * @throws TemporalityDatabaseException in case of a database error, or if a record to terminate is no longer stored
-     * @throws IllegalArgumentException if temporalityActionType or record is null
+     * @throws IllegalArgumentException if temporalityActionType or record is null, or the data key is a time which is more precise than microseconds
      * @throws IllegalStateException if the database is not supported, or a validity column does not store an exact point in time
      * @see com.github.toolarium.temporality.handler.IDAOService#write(com.github.toolarium.temporality.handler.TemporalityActionType, java.lang.Object)
      */
@@ -139,36 +147,164 @@ public abstract class AbstractJdbcDaoService<R extends ITemporalityRecord<R, ?, 
     public void write(TemporalityActionType temporalityActionType, R record) {
         checkNotNull("temporalityActionType", temporalityActionType);
         checkNotNull("record", record);
-        Object primaryKey = record.getPrimaryKey();
+        TemporalityJdbcColumns.checkPrecision(record.getDataKey());
         boolean autoCommit = false;
         boolean written = false;
         try (Connection connection = openConnection()) {
             autoCommit = connection.getAutoCommit();
-            if (primaryKey != null) {
-                if (executeUpdate(connection, createUpdate(connection, record), autoCommit, true) > 0) {
-                    written = true;
-                    return;
-                }
-                if (TemporalityActionType.TERMINATE.equals(temporalityActionType)) {
-                    // an insert would bring back a record which was deleted in the meantime
-                    throw new TemporalityDatabaseException("Could not write the temporality record: the record to terminate is no longer stored in " + tableName, true, null);
-                }
-            }
-
-            if (primaryKey != null) {
-                insertWithPrimaryKey(connection, record, autoCommit);
-            } else {
-                // repeating an insert without primary key could store the record twice
-                executeUpdate(connection, createInsert(connection, record, false), autoCommit, false);
-            }
+            writeRecord(connection, temporalityActionType, record, autoCommit);
             written = true;
         } catch (SQLException e) {
             if (written) {
-                handleCloseError("written", autoCommit, e);
+                handleCloseError(WRITTEN, autoCommit, e);
                 return;
             }
             throw toException("write", e);
         }
+    }
+
+
+    /**
+     * Write several records with one connection, and records of the same kind in batches. The result is the same as with single writes. In
+     * auto-commit mode an error can leave a part of the records stored; if one of them has no primary key, the error is then not
+     * repeatable, because repeating could store it twice.
+     *
+     * @throws TemporalityDatabaseException in case of a database error, or if a record to terminate is no longer stored
+     * @throws IllegalArgumentException if temporalityActionType, records or one of the records is null, or a data key is a time which is more precise than microseconds
+     * @throws IllegalStateException if the database is not supported, or a validity column does not store an exact point in time
+     * @see com.github.toolarium.temporality.handler.IDAOService#write(com.github.toolarium.temporality.handler.TemporalityActionType, java.util.List)
+     */
+    @Override
+    public void write(TemporalityActionType temporalityActionType, List<R> records) {
+        checkNotNull("temporalityActionType", temporalityActionType);
+        checkNotNull("records", records);
+        boolean insertOnce = false;
+        for (R record : records) {
+            checkNotNull("record", record);
+            TemporalityJdbcColumns.checkPrecision(record.getDataKey());
+            insertOnce = insertOnce || record.getPrimaryKey() == null;
+        }
+        if (records.isEmpty()) {
+            return;
+        }
+        boolean autoCommit = false;
+        boolean written = false;
+        try (Connection connection = openConnection()) {
+            autoCommit = connection.getAutoCommit();
+            int index = 0;
+            while (index < records.size()) {
+                index = writeBatch(connection, temporalityActionType, records, index, autoCommit);
+            }
+            written = true;
+        } catch (SQLException e) {
+            if (written) {
+                handleCloseError(WRITTEN, autoCommit, e);
+                return;
+            }
+            throw toBatchException(toException("write", e), autoCommit && insertOnce && records.size() > 1);
+        } catch (TemporalityDatabaseException e) {
+            throw toBatchException(e, autoCommit && insertOnce && records.size() > 1);
+        }
+    }
+
+
+    /**
+     * Get the exception of a batch: it is not repeatable if repeating could store records twice.
+     *
+     * @param e the exception
+     * @param partial true if a part of the records can be stored already, and one of them has no primary key
+     * @return the exception
+     */
+    private TemporalityDatabaseException toBatchException(TemporalityDatabaseException e, boolean partial) {
+        if (!partial || !e.isRepeatable()) {
+            return e;
+        }
+        return new TemporalityDatabaseException(e.getMessage() + ". A part of the records can be stored already: read them before you repeat the write", false, e.getCause());
+    }
+
+
+    /**
+     * Write the next records which have the same SQL statement in one batch.
+     *
+     * @param connection the connection
+     * @param temporalityActionType the temporality action type
+     * @param records all records
+     * @param from the index of the next record
+     * @param autoCommit true if the connection is in auto-commit mode
+     * @return the index of the first record which is not written yet
+     * @throws SQLException in case of an error
+     */
+    private int writeBatch(Connection connection, TemporalityActionType temporalityActionType, List<R> records, int from, boolean autoCommit) throws SQLException {
+        final SqlStatement first = createChange(connection, records.get(from));
+        List<SqlStatement> statements = new ArrayList<>();
+        statements.add(first);
+        boolean sameStatement = !first.hasLargeObject();
+        while (sameStatement && statements.size() < MAX_BATCH_SIZE && from + statements.size() < records.size()) {
+            SqlStatement next = createChange(connection, records.get(from + statements.size()));
+            sameStatement = !next.hasLargeObject() && next.getSql().equals(first.getSql());
+            if (sameStatement) {
+                statements.add(next);
+            }
+        }
+        if (statements.size() == 1) {
+            writeRecord(connection, temporalityActionType, records.get(from), autoCommit);
+            return from + 1;
+        }
+
+        final boolean update = records.get(from).getPrimaryKey() != null;
+        final int[] counts = execute(connection, statements, autoCommit, update);
+        if (update) {
+            for (int i = 0; i < statements.size(); i++) {
+                if (i >= counts.length || counts[i] <= 0) {
+                    // not stored, or the driver does not tell it: write it again on its own
+                    writeRecord(connection, temporalityActionType, records.get(from + i), autoCommit);
+                }
+            }
+        }
+        return from + statements.size();
+    }
+
+
+    /**
+     * Create the statement which writes a record: an update if it has a primary key, otherwise an insert.
+     *
+     * @param connection the connection
+     * @param record the record
+     * @return the statement
+     * @throws SQLException in case of an error
+     */
+    private SqlStatement createChange(Connection connection, R record) throws SQLException {
+        if (record.getPrimaryKey() != null) {
+            return createUpdate(connection, record);
+        }
+        return createInsert(connection, record, false);
+    }
+
+
+    /**
+     * Update a record, or insert it if it has no primary key or its primary key is not stored.
+     *
+     * @param connection the connection
+     * @param temporalityActionType the temporality action type
+     * @param record the record
+     * @param autoCommit true if the connection is in auto-commit mode
+     * @throws SQLException in case of an error
+     * @throws TemporalityDatabaseException if a record to terminate is no longer stored
+     */
+    private void writeRecord(Connection connection, TemporalityActionType temporalityActionType, R record, boolean autoCommit) throws SQLException {
+        if (record.getPrimaryKey() == null) {
+            // repeating an insert without primary key could store the record twice
+            executeUpdate(connection, createInsert(connection, record, false), autoCommit, false);
+            return;
+        }
+        if (executeUpdate(connection, createUpdate(connection, record), autoCommit, true) > 0) {
+            return;
+        }
+        if (TemporalityActionType.TERMINATE.equals(temporalityActionType)) {
+            // an insert would bring back a record which was deleted in the meantime
+            throw new TemporalityDatabaseException("Could not write the temporality record: the record to terminate is no longer stored in " + tableName, true, null);
+        }
+        insertWithPrimaryKey(connection, record, autoCommit);
     }
 
 
@@ -566,8 +702,7 @@ public abstract class AbstractJdbcDaoService<R extends ITemporalityRecord<R, ?, 
 
 
     /**
-     * Execute an update statement. An error while closing the statement after a successful execution is only logged: the change is
-     * done, and a broken connection still fails at the commit.
+     * Execute an update statement, see {@link #execute(Connection, List, boolean, boolean)}.
      *
      * @param connection the connection
      * @param statement the statement
@@ -578,10 +713,36 @@ public abstract class AbstractJdbcDaoService<R extends ITemporalityRecord<R, ?, 
      * @throws TemporalityDatabaseException if it is not known whether the change is stored
      */
     private int executeUpdate(Connection connection, SqlStatement statement, boolean autoCommit, boolean repeatable) throws SQLException {
-        final PreparedStatement preparedStatement = prepare(connection, statement);
-        int result;
+        return execute(connection, List.of(statement), autoCommit, repeatable)[0];
+    }
+
+
+    /**
+     * Execute update statements with the same SQL text, several ones as batch. An error while closing the statement after a successful
+     * execution is only logged: the change is done, and a broken connection still fails at the commit.
+     *
+     * @param connection the connection
+     * @param statements the statements, not empty
+     * @param autoCommit true if the connection is in auto-commit mode: if it is lost, the change can be stored already
+     * @param repeatable true if repeating the statements does no harm if the change is stored already
+     * @return the number of changed records of each statement; in a batch a driver can return a negative number if it is not known
+     * @throws SQLException in case of an error
+     * @throws TemporalityDatabaseException if it is not known whether the change is stored
+     */
+    private int[] execute(Connection connection, List<SqlStatement> statements, boolean autoCommit, boolean repeatable) throws SQLException {
+        final PreparedStatement preparedStatement = prepare(connection, statements.get(0));
+        int[] result;
         try {
-            result = preparedStatement.executeUpdate();
+            if (statements.size() == 1) {
+                result = new int[] {preparedStatement.executeUpdate()};
+            } else {
+                preparedStatement.addBatch();
+                for (SqlStatement statement : statements.subList(1, statements.size())) {
+                    statement.bind(preparedStatement);
+                    preparedStatement.addBatch();
+                }
+                result = executeBatch(preparedStatement);
+            }
         } catch (SQLException | RuntimeException e) {
             try {
                 preparedStatement.close();
@@ -605,6 +766,28 @@ public abstract class AbstractJdbcDaoService<R extends ITemporalityRecord<R, ?, 
 
 
     /**
+     * Execute a batch. An error is thrown like the one of a single statement: the drivers wrap it, and then its kind is not visible.
+     *
+     * @param preparedStatement the statement
+     * @return the number of changed records of each statement
+     * @throws SQLException in case of an error
+     */
+    private int[] executeBatch(PreparedStatement preparedStatement) throws SQLException {
+        try {
+            return preparedStatement.executeBatch();
+        } catch (BatchUpdateException e) {
+            for (Throwable error : new Throwable[] {e.getCause(), e.getNextException()}) {
+                if (error instanceof SQLTransientException || error instanceof SQLRecoverableException
+                        || (error instanceof SQLException && (((SQLException) error).getSQLState() != null || ((SQLException) error).getErrorCode() != 0))) {
+                    throw (SQLException) error;
+                }
+            }
+            throw e;
+        }
+    }
+
+
+    /**
      * Prepare a statement and bind its parameters.
      *
      * @param connection the connection
@@ -621,7 +804,8 @@ public abstract class AbstractJdbcDaoService<R extends ITemporalityRecord<R, ?, 
 
 
     /**
-     * Convert a database error into an unchecked exception; if it is not temporary, the column types are read again on the next call.
+     * Convert a database error into an unchecked exception; if it can come from a changed table, the column types are read again on the
+     * next call.
      *
      * @param action the action
      * @param e the database error
@@ -629,7 +813,7 @@ public abstract class AbstractJdbcDaoService<R extends ITemporalityRecord<R, ?, 
      */
     private TemporalityDatabaseException toException(String action, SQLException e) {
         final boolean temporary = TemporalityJdbcDialect.isTemporary(dialect, e);
-        if (!temporary) {
+        if (!temporary && !TemporalityJdbcDialect.isConstraintViolation(e)) {
             // the table may have changed: read the column types again
             payloadColumns = null;
         }

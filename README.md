@@ -242,6 +242,7 @@ IDAOService<R>
 | Method | Description |
 |---|---|
 | `void write(TemporalityActionType, R)` | Persist a record. If `getPrimaryKey()` is null the storage layer must assign a new key. The record can be a copy of the one you passed to the handler, so a key set on it does not always reach the caller. |
+| `void write(TemporalityActionType, List<R>)` | Optional: persist several records at once. The default calls `write` for each record; the normalizer uses it. Override it to save many records faster. |
 | `void delete(R)` | Remove the record identified by its primary key. |
 | `List<R> search(R filter)` | Return **all** stored records for `filter.getDataKey()`. The handler evaluates time ranges itself; do not pre-filter by date here. Each record must have its primary key, otherwise the write fails with an `IllegalStateException`. A data key `null` needs `IS NULL` in SQL. |
 | `List<R> search(R filter, Instant validTillFrom)` | Optional: return only the records whose `validTill` is `null` or not before `validTillFrom`. The handler calls this method; by default it returns all records of `search(R)`. Override it to avoid loading the whole history on every write. |
@@ -565,6 +566,9 @@ The normalizer and the in-memory handler save a change with several DAO calls. T
 responsible for the transaction around them (e.g. a transaction-aware `DataSource` of Spring or
 JTA); otherwise each call commits on its own, and a failure in the middle leaves a partial change.
 
+The normalizer passes consecutive changes of the same kind together, with `write(TemporalityActionType, List<R>)`. `AbstractJdbcDaoService` saves them in
+batches and does not call the `write` of a single record for that, so if you override one of them, override both.
+
 If a record to terminate was deleted in the meantime by another transaction, the DAO throws a
 repeatable `TemporalityDatabaseException` instead of inserting it again (see [Error handling](#error-handling)).
 On MySQL and MariaDB, do not set the driver option `useAffectedRows=true`: an update without a change would then look
@@ -589,6 +593,8 @@ like a deleted record.
 - An own transaction runs with `READ COMMITTED`. If the connections of your pool have another isolation level (the default of
   MySQL and MariaDB is `REPEATABLE READ`), the handler changes and restores it on each write. Setting the pool to
   `READ COMMITTED` saves these calls.
+- On MySQL and MariaDB each write reads all versions of the data key, on the other databases only those which end at or after the new `validFrom`.
+  This avoids waits between different data keys, but writes become slower if a data key has tens of thousands of versions.
 - Concurrent writes of the same data key wait for each other, so they never overlap, see [Lock table](#lock-table).
 
 ### Lock table
@@ -647,6 +653,9 @@ original `SQLException`, if there is one. The handler repeats its own transactio
 - `false`: any other error, e.g. a missing table. Repeating does not help. If only the connection failed after the commit, the
   message says that the record is written.
 
+If writing several records with `AbstractJdbcDaoService` (used by the normalizer) fails in auto-commit mode, a part of the records can be stored already. If one of
+several records has no primary key, `isRepeatable()` is then always `false`, because repeating could store it twice. Use a transaction to avoid this.
+
 If the connection is lost during the commit, nobody knows whether the change is stored, and the message says so. A write with the JDBC
 handler can be repeated, and an update or delete with the DAO, too. For an insert with `AbstractJdbcDaoService` (record without primary key, auto-commit)
 `isRepeatable()` is `false`, because it could be stored twice: read the stored records first.
@@ -690,6 +699,7 @@ way the record's `equals()` does; otherwise a changed record can be treated as u
   `Boolean`, integer types, `BigDecimal`, `UUID`, `LocalDate`, `LocalDateTime` or `OffsetDateTime` (depending on the database).
   An enum or an `Instant` is rejected with an `IllegalArgumentException`; use e.g. the name of the enum as `String`
   and an `OffsetDateTime`.
+- A time as data key must not be more precise than microseconds, see [Precision of times](#precision-of-times).
 - On Oracle, an empty text as data key is rejected with an `IllegalArgumentException`, because Oracle stores it as `NULL`. For the same
   reason the JDBC handler treats an empty text or `byte[]` and `null` as the same payload there; the in-memory handler writes such a record again.
 - `CHAR(n)` columns are compared without trailing spaces: `equals()` must ignore them too. In a `CHAR(n)` data key column trailing spaces are ignored as well.
@@ -701,6 +711,29 @@ way the record's `equals()` does; otherwise a changed record can be treated as u
   (`byte[]`, `BigDecimal` with another scale); otherwise the in-memory handler writes an unchanged record again.
 - Floating point (`FLOAT`, `REAL`, `DOUBLE`), `JSON` and `XML` payload columns are rejected with an
   `IllegalStateException`, because the database can not compare them exactly.
+
+### Precision of times
+
+Java times can have nanoseconds, but most databases store only microseconds and may round the rest. The JDBC handler and
+`AbstractJdbcDaoService` therefore work with microseconds:
+
+| Time used as | More precise than microseconds, e.g. `12:00:00.123456789` |
+|---|---|
+| `validFrom`, `validTill` | Truncated to the `precision` of `@TemporalityTable` (default `ChronoUnit.MICROS`) |
+| Data key | Rejected with an `IllegalArgumentException`: after rounding, two different data keys could become the same one and their records could overlap |
+| Payload | Not checked: truncate it yourself, otherwise an unchanged record can be written again |
+
+Truncate a data key before you use it, for writing and for searching:
+
+```java
+LocalDateTime dataKey = time.truncatedTo(ChronoUnit.MICROS);
+```
+
+If a column stores less than microseconds, e.g. `DATETIME` on MySQL (seconds) or on SQL Server (about 3 milliseconds), use only values
+which the column can store exactly. The handler does not check this.
+
+The in-memory handler with your own DAO does not reject such data keys; there, your DAO is responsible for the precision, see
+`getTimestampPrecision()` in [IDAOService](#idaoservice) for the validity.
 
 ### Limitations
 
@@ -993,7 +1026,7 @@ Check these points only if they apply to you:
 |---|---|---|
 | your application creates the primary keys, not the database | a primary key which you set on a new record no longer reaches the DAO | create it in `IDAOService.write` if `getPrimaryKey()` is `null` |
 | `IDAOService.search` returns stored records without primary key | the write fails with an `IllegalStateException`; before, overlapping records could be saved | set the primary key when you read the records |
-| overlapping records with the same `validFrom` are already stored | a write with this `validFrom` removes the overlap and can delete the surplus records; before, the new record was stored several times | check your data before, e.g. with `TemporalityOverlapCheck` |
+| overlapping records with the same `validFrom` are already stored | a write with this `validFrom` removes the overlap and can delete the surplus records; before, the new record was stored several times | check your data before, e.g. with `TemporalityOverlapCheck.findOverlaps(records, 100)`, which stops after 100 overlaps |
 | your DAO relies on being called for unchanged records by the normalizer | the normalizer no longer writes them | do not rely on it |
 | your application uses the Java module path | the `impl` classes are no longer accessible | use `TemporalityHandlerFactory` |
 

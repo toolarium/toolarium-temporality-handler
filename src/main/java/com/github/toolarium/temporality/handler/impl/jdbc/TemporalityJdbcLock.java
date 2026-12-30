@@ -20,6 +20,7 @@ import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.HexFormat;
 import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -40,7 +41,7 @@ final class TemporalityJdbcLock {
     private static final Duration INITIALIZE_TIMEOUT = Duration.ofSeconds(60);
     private static final String LOCK_KEY = "lock_key";
     private static final String VALUE = "value ";
-    private static final Pattern NUMBER = Pattern.compile("[+-]?[0-9]+([.][0-9]+)?");
+    private static final Pattern NUMBER = Pattern.compile("[+-]?[0-9]+([.][0-9]+)?(e[+-]?[0-9]{1,9})?");
     private static final String CONDITION = " WHERE " + LOCK_KEY + " = ";
     private final String tableName;
     private final boolean allowDdl;
@@ -86,8 +87,9 @@ final class TemporalityJdbcLock {
      * @throws IllegalStateException if the database is not supported, or in case of an unexpected error
      */
     void initialize(DataSource dataSource, Duration timeout) {
+        final CheckConnection opened = new CheckConnection();
         FutureTask<Void> task = new FutureTask<>(() -> {
-            initializeTable(dataSource);
+            initializeTable(dataSource, opened);
             return null;
         });
         Thread thread = new Thread(null, task, "temporality-lock-table", 0, false);
@@ -97,11 +99,11 @@ final class TemporalityJdbcLock {
         try {
             task.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
-            task.cancel(true);
+            cancel(task, opened);
             throw new TemporalityDatabaseException("Could not check the lock table " + tableName + " within " + timeout.toSeconds()
                                                    + " seconds. Is there no free connection? Do not create the handler inside of a transaction or a static initializer", true, e);
         } catch (InterruptedException e) {
-            task.cancel(true);
+            cancel(task, opened);
             Thread.currentThread().interrupt();
             throw new TemporalityDatabaseException("Interrupted while checking the lock table " + tableName, true, e);
         } catch (ExecutionException e) {
@@ -117,29 +119,69 @@ final class TemporalityJdbcLock {
 
 
     /**
+     * Cancel the check. If the database does not answer, an interrupt alone does not end the call of the driver: its connection is aborted,
+     * too, so the thread ends. This runs in an own thread, because also the abort can wait for the database.
+     *
+     * @param task the check
+     * @param opened the connection of the check
+     */
+    private void cancel(FutureTask<Void> task, CheckConnection opened) {
+        if (!task.cancel(true)) {
+            return;
+        }
+        final Connection connection = opened.cancel();
+        if (connection == null) {
+            return;
+        }
+        Thread thread = new Thread(null, () -> {
+            try {
+                connection.abort(Runnable::run);
+            } catch (SQLException | RuntimeException e) {
+                if (log.isDebugEnabled()) {
+                    log.debug("Could not abort the connection: {}", e.getMessage(), e);
+                }
+            } finally {
+                opened.setAborted();
+            }
+        }, "temporality-lock-table-abort", 0, false);
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+
+    /**
      * Check that the lock table exists, and create it if it is missing.
      *
      * @param dataSource the data source
+     * @param opened knows the connection as long as it is used
      * @throws TemporalityDatabaseException in case of a database error, see {@link #initialize(DataSource)}
      * @throws IllegalArgumentException if the database does not accept the table name
      * @throws IllegalStateException if the database is not supported
      */
-    private void initializeTable(DataSource dataSource) {
+    private void initializeTable(DataSource dataSource, CheckConnection opened) {
         boolean connected = false;
         boolean ready = false;
         TemporalityJdbcDialect dialect = null;
         try (Connection connection = dataSource.getConnection()) {
             connected = true;
-            dialect = TemporalityJdbcDialect.detect(connection);
-            dialect.checkName(tableName);
-            SQLException missing = checkTable(connection);
-            if (missing != null) {
-                if (TemporalityJdbcDialect.isTemporary(dialect, missing)) {
-                    throw missing;
-                }
-                createTable(connection, dialect, missing);
+            if (!opened.open(connection)) {
+                throw new SQLException("The check was cancelled");
             }
-            ready = true;
+            try {
+                dialect = TemporalityJdbcDialect.detect(connection);
+                dialect.checkName(tableName);
+                SQLException missing = checkTable(connection);
+                if (missing != null) {
+                    if (TemporalityJdbcDialect.isTemporary(dialect, missing)) {
+                        throw missing;
+                    }
+                    createTable(connection, dialect, missing);
+                }
+                ready = true;
+            } finally {
+                // a pool can hand it out again after the close: it must not be aborted any more
+                opened.release();
+            }
         } catch (SQLException e) {
             if (log.isDebugEnabled()) {
                 log.debug("Error while checking the lock table {}: {}", tableName, e.getMessage(), e);
@@ -262,9 +304,11 @@ final class TemporalityJdbcLock {
      * @param recordTable the record table
      * @param dataKey the data key, may be null
      * @return the key, 64 characters
+     * @throws IllegalArgumentException if the data key is a time which is more precise than microseconds
      * @throws IllegalStateException if the Java runtime has no SHA-256
      */
     static String createLockKey(String recordTable, Object dataKey) {
+        TemporalityJdbcColumns.checkPrecision(dataKey);
         final String table = recordTable.substring(recordTable.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT);
         String key;
         if (dataKey == null) {
@@ -273,13 +317,12 @@ final class TemporalityJdbcLock {
             key = VALUE + HexFormat.of().formatHex(TemporalityJdbcColumns.trimTrailing((byte[]) dataKey));
         } else if (dataKey instanceof OffsetDateTime) {
             key = VALUE + ((OffsetDateTime) dataKey).toInstant();
+        } else if (dataKey instanceof BigDecimal) {
+            key = VALUE + toNumberText((BigDecimal) dataKey);
         } else {
             String text = dataKey.toString().strip().toLowerCase(Locale.ROOT);
-            if (dataKey instanceof BigDecimal) {
-                text = ((BigDecimal) dataKey).toPlainString();
-            }
             if (NUMBER.matcher(text).matches()) {
-                text = new BigDecimal(text).stripTrailingZeros().toPlainString();
+                text = toNumberText(new BigDecimal(text));
             }
             key = VALUE + text;
         }
@@ -288,6 +331,18 @@ final class TemporalityJdbcLock {
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 is not available: " + e.getMessage(), e);
         }
+    }
+
+
+    /**
+     * Convert a number into a text which is the same for each notation of its value. It is not the plain notation, which would need a lot
+     * of memory for a number with a huge exponent.
+     *
+     * @param number the number
+     * @return the text
+     */
+    private static String toNumberText(BigDecimal number) {
+        return number.stripTrailingZeros().toString();
     }
 
 
@@ -399,6 +454,70 @@ final class TemporalityJdbcLock {
     private void executeUpdate(Connection connection, SqlStatement statement) throws SQLException {
         try (PreparedStatement preparedStatement = statement.prepare(connection, queryTimeoutSeconds)) {
             preparedStatement.executeUpdate();
+        }
+    }
+
+
+    /**
+     * The connection of a check which can be cancelled by another thread. It is either aborted or closed regularly, never aborted after the close.
+     */
+    static final class CheckConnection {
+        private final CountDownLatch aborted = new CountDownLatch(1);
+        private Connection connection;
+        private boolean cancelled;
+
+
+        /**
+         * Set the connection.
+         *
+         * @param openedConnection the connection
+         * @return false if the check is cancelled already
+         */
+        synchronized boolean open(Connection openedConnection) {
+            if (cancelled) {
+                return false;
+            }
+            connection = openedConnection;
+            return true;
+        }
+
+
+        /**
+         * Cancel the check.
+         *
+         * @return the connection which the caller must abort, and then call {@link #setAborted()}; null if there is none
+         */
+        synchronized Connection cancel() {
+            cancelled = true;
+            return connection;
+        }
+
+
+        /**
+         * The connection is aborted.
+         */
+        void setAborted() {
+            aborted.countDown();
+        }
+
+
+        /**
+         * End the use of the connection before it is closed. If it is being aborted, this waits until that is done.
+         */
+        void release() {
+            synchronized (this) {
+                if (!cancelled) {
+                    connection = null;
+                    return;
+                }
+            }
+            // the interrupt of the cancelled check would end the wait
+            Thread.interrupted();
+            try {
+                aborted.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 }

@@ -15,7 +15,7 @@ dependencies {
     // logging
     implementation "org.slf4j:slf4j-api:${commonGradleSlf4jApiVersion}"
     testRuntimeOnly "ch.qos.logback:logback-classic:${commonGradleLogbackVersion}"
-    testRuntimeOnly "org.junit.platform:junit-platform-commons:1.7.0"
+    //testRuntimeOnly "org.junit.platform:junit-platform-commons:1.7.0"
 
     // jdbc tests (the jdbc handler itself needs only java.sql)
     testImplementation "com.h2database:h2:2.3.232"

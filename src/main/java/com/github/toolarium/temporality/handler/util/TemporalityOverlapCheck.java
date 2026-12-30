@@ -34,7 +34,8 @@ public final class TemporalityOverlapCheck {
 
     /**
      * Finds the overlapping pairs of records of the same data key, in the order of the records. The records of a data key are ordered
-     * by their start, so each one is compared only with those which have not ended before.
+     * by their start, so each one is compared only with those which have not ended before. If many records of a data key overlap, the number
+     * of pairs is very large (10,000 open-ended records have about 50 million pairs): then use {@link #findOverlaps(Collection, int)}.
      *
      * @param records the records; an element which is null is ignored
      * @param <R> the record type
@@ -42,8 +43,26 @@ public final class TemporalityOverlapCheck {
      * @throws IllegalArgumentException if records is null
      */
     public static <R extends ITemporalityRecord<R, ?, ?>> List<Map.Entry<R, R>> findOverlaps(Collection<R> records) {
+        return findOverlaps(records, Integer.MAX_VALUE);
+    }
+
+
+    /**
+     * Finds overlapping pairs of records of the same data key, but stops at a maximum number of pairs, so the memory and the time are limited.
+     *
+     * @param records the records; an element which is null is ignored
+     * @param maxOverlaps the maximum number of pairs, e.g. 1 to know only whether there is an overlap
+     * @param <R> the record type
+     * @return the overlapping pairs in the order of the records, empty if no two records overlap; if there are more than the maximum, it is not
+     *         defined which of them are returned
+     * @throws IllegalArgumentException if records is null or maxOverlaps is not positive
+     */
+    public static <R extends ITemporalityRecord<R, ?, ?>> List<Map.Entry<R, R>> findOverlaps(Collection<R> records, int maxOverlaps) {
         if (records == null) {
             throw new IllegalArgumentException("records must not be null");
+        }
+        if (maxOverlaps <= 0) {
+            throw new IllegalArgumentException("maxOverlaps must be positive");
         }
 
         final List<R> list = new ArrayList<>(records);
@@ -59,18 +78,7 @@ public final class TemporalityOverlapCheck {
 
         List<int[]> pairs = new ArrayList<>();
         for (List<Integer> indexes : indexesByKey.values()) {
-            indexes.sort(Comparator.comparing((Integer i) -> list.get(i).getValidFrom()));
-            List<Integer> active = new ArrayList<>();
-            for (Integer index : indexes) {
-                final R record = list.get(index);
-                active.removeIf(i -> !startsBeforeEnd(record, list.get(i)));
-                for (Integer other : active) {
-                    if (overlap(list.get(other), record)) {
-                        pairs.add(new int[] {Math.min(other, index), Math.max(other, index)});
-                    }
-                }
-                active.add(index);
-            }
+            addOverlaps(list, indexes, maxOverlaps, pairs);
         }
         pairs.sort(Comparator.comparingInt((int[] pair) -> pair[0]).thenComparingInt(pair -> pair[1]));
 
@@ -79,6 +87,34 @@ public final class TemporalityOverlapCheck {
             overlaps.add(new AbstractMap.SimpleImmutableEntry<>(list.get(pair[0]), list.get(pair[1])));
         }
         return overlaps;
+    }
+
+
+    /**
+     * Add the overlapping pairs of the records of a data key, until the maximum number of pairs is reached.
+     *
+     * @param list all records
+     * @param indexes the indexes of the records of the data key, sorted by this method
+     * @param maxOverlaps the maximum number of pairs
+     * @param pairs the pairs of indexes, extended by this method
+     * @param <R> the record type
+     */
+    private static <R extends ITemporalityRecord<R, ?, ?>> void addOverlaps(List<R> list, List<Integer> indexes, int maxOverlaps, List<int[]> pairs) {
+        indexes.sort(Comparator.comparing((Integer i) -> list.get(i).getValidFrom()));
+        List<Integer> active = new ArrayList<>();
+        for (Integer index : indexes) {
+            final R record = list.get(index);
+            active.removeIf(i -> !startsBeforeEnd(record, list.get(i)));
+            for (Integer other : active) {
+                if (pairs.size() >= maxOverlaps) {
+                    return;
+                }
+                if (overlap(list.get(other), record)) {
+                    pairs.add(new int[] {Math.min(other, index), Math.max(other, index)});
+                }
+            }
+            active.add(index);
+        }
     }
 
 

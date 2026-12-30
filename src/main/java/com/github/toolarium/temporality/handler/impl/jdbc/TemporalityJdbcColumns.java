@@ -6,12 +6,16 @@
 package com.github.toolarium.temporality.handler.impl.jdbc;
 
 import com.github.toolarium.temporality.handler.impl.TemporalityKeys;
+import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.Timestamp;
 import java.sql.Types;
+import java.time.temporal.ChronoField;
+import java.time.temporal.TemporalAccessor;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -43,6 +47,7 @@ import java.util.concurrent.TimeUnit;
 public final class TemporalityJdbcColumns {
     private static final String BINARY_COLLATION = "Latin1_General_BIN2";
     private static final String BINARY_TYPE = "BINARY";
+    private static final int NANOS_PER_MICRO = 1000;
     private static final long MAX_AGE_NANOS = TimeUnit.MINUTES.toNanos(10);
     private final String tableName;
     private final TemporalityJdbcDialect dialect;
@@ -280,7 +285,8 @@ public final class TemporalityJdbcColumns {
      * @param statement the statement
      * @param column the data key column
      * @param value the data key
-     * @throws IllegalArgumentException if statement or column is null, or if the data key is an empty text on Oracle: it is stored as null, so it could not be found again
+     * @throws IllegalArgumentException if statement or column is null, if the data key is an empty text on Oracle (it is stored as null, so it could not be found again),
+     *         or if it is a time which is more precise than microseconds
      */
     public void appendDataKeyEquals(SqlStatement statement, String column, Object value) {
         checkNotNull("statement", statement);
@@ -292,6 +298,7 @@ public final class TemporalityJdbcColumns {
         if (TemporalityJdbcDialect.ORACLE.equals(dialect) && "".equals(value)) {
             throw new IllegalArgumentException("The data key must not be empty: Oracle stores an empty text as null");
         }
+        checkPrecision(value);
         Object dataKey = fillUp(value, dataKeyBinaryLength);
         if (fixedDataKeyType != null && value instanceof String) {
             if (!fixedDataKeyType.isEmpty()) {
@@ -301,6 +308,26 @@ public final class TemporalityJdbcColumns {
             dataKey = TemporalityKeys.trimTrailing((String) value);
         }
         appendTextEquals(statement, column, dataKey, dataKeyCollation);
+    }
+
+
+    /**
+     * Reject a time as data key which is more precise than microseconds: most databases round it. Then two different data keys could become the
+     * same stored one, or the stored records would not be found again; both would lead to overlaps.
+     *
+     * @param dataKey the data key, may be null
+     * @throws IllegalArgumentException if it is a time with nanoseconds
+     */
+    public static void checkPrecision(Object dataKey) {
+        int nanos = 0;
+        if (dataKey instanceof Timestamp) {
+            nanos = ((Timestamp) dataKey).getNanos();
+        } else if (dataKey instanceof TemporalAccessor && ((TemporalAccessor) dataKey).isSupported(ChronoField.NANO_OF_SECOND)) {
+            nanos = ((TemporalAccessor) dataKey).get(ChronoField.NANO_OF_SECOND);
+        }
+        if (nanos % NANOS_PER_MICRO != 0) {
+            throw new IllegalArgumentException("A time as data key must not be more precise than microseconds, because databases round it: truncate it first");
+        }
     }
 
 
@@ -376,9 +403,10 @@ public final class TemporalityJdbcColumns {
 
 
     /**
-     * Check that a value which the database found with {@code column = ?} is also equal in Java. Only texts and binaries are
-     * checked, other types are compared exactly by the database. The trailing spaces of a fixed length text and the trailing zeros
-     * of a fixed length binary are ignored: the database adds them.
+     * Check that a value which the database found with {@code column = ?} is also equal in Java. Only texts, binaries and numbers in a text
+     * column are checked, other types are compared exactly by the database. The trailing spaces of a fixed length text and the trailing zeros
+     * of a fixed length binary are ignored: the database adds them. For a number, MySQL and MariaDB convert the text and ignore what
+     * follows the digits, so {@code 1abc} would be equal to 1.
      *
      * @param value the value searched for
      * @param resultSet the result set, positioned on the row
@@ -398,6 +426,9 @@ public final class TemporalityJdbcColumns {
             }
             return Arrays.equals((byte[]) value, stored);
         }
+        if (value instanceof Number && (isVariableText(type) || isFixedText(type, typeName))) {
+            return isSameNumber((Number) value, resultSet.getString(index));
+        }
         if (!(value instanceof String)) {
             return true;
         }
@@ -408,6 +439,33 @@ public final class TemporalityJdbcColumns {
             return TemporalityKeys.isSameFixedText(value, resultSet.getString(index));
         }
         return true;
+    }
+
+
+    /**
+     * Tells whether a stored text is a notation of a number.
+     *
+     * @param value the number
+     * @param stored the stored text, may be null
+     * @return true if the text is the same number
+     */
+    private static boolean isSameNumber(Number value, String stored) {
+        if (stored == null) {
+            return false;
+        }
+        try {
+            final BigDecimal number = new BigDecimal(stored.strip());
+            if (value instanceof Double) {
+                return number.doubleValue() == value.doubleValue();
+            }
+            if (value instanceof Float) {
+                return number.floatValue() == value.floatValue();
+            }
+            return number.compareTo(new BigDecimal(value.toString())) == 0;
+        } catch (NumberFormatException e) {
+            // another text, e.g. 1abc
+            return false;
+        }
     }
 
 

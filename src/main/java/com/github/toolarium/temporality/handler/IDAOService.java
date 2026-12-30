@@ -39,6 +39,22 @@ public interface IDAOService<R> {
 
 
     /**
+     * Write several records. The temporality normalizer passes consecutive changes with the same action type together.
+     *
+     * <p>The default implementation calls {@link #write(TemporalityActionType, Object)} for each record. Override it to write many records
+     * faster, e.g. as JDBC batch; the result must be the same.</p>
+     *
+     * @param temporalityActionType the temporality action type of all records
+     * @param records the records
+     */
+    default void write(TemporalityActionType temporalityActionType, List<R> records) {
+        for (R record : records) {
+            write(temporalityActionType, record);
+        }
+    }
+
+
+    /**
      * Delete record
      *
      * @param record the record

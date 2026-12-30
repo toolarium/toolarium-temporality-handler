@@ -170,6 +170,16 @@ public final class SqlStatement {
 
 
     /**
+     * Tells whether a parameter is bound as stream. Not every driver supports streams in a batch.
+     *
+     * @return true if there is a value of a large object column
+     */
+    public boolean hasLargeObject() {
+        return parameters.stream().anyMatch(LargeObject.class::isInstance);
+    }
+
+
+    /**
      * Get the SQL text.
      *
      * @return the SQL text

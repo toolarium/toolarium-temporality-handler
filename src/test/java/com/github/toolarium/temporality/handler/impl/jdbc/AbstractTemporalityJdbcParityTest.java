@@ -1583,7 +1583,7 @@ public abstract class AbstractTemporalityJdbcParityTest {
     @Test
     public void nullRecordOfDao() {
         final String message = "record must not be null";
-        assertEquals(message, assertThrows(IllegalArgumentException.class, () -> jdbcDao.write(TemporalityActionType.CREATE, null)).getMessage());
+        assertEquals(message, assertThrows(IllegalArgumentException.class, () -> jdbcDao.write(TemporalityActionType.CREATE, (MyRecord) null)).getMessage());
         assertEquals(message, assertThrows(IllegalArgumentException.class, () -> jdbcDao.delete(null)).getMessage());
         assertEquals("primaryKey of the record must not be null", assertThrows(IllegalArgumentException.class, () -> jdbcDao.delete(record(VALUE_A, T1, T3))).getMessage());
         assertEquals("recordFilter must not be null", assertThrows(IllegalArgumentException.class, () -> jdbcDao.search(null)).getMessage());
@@ -2093,6 +2093,104 @@ public abstract class AbstractTemporalityJdbcParityTest {
 
         assertEquals(0, jdbcHandler.writeTemporalityRecord(record(VALUE_A, T1, T3), jdbcDao));
         assertEquals(1, readAll(JDBC_TABLE, false).size());
+    }
+
+
+    /**
+     * Many records are written in batches with the same result as single writes: inserts, updates, an update of a record which is not
+     * stored, and large objects. A record to terminate must be stored.
+     *
+     * @throws SQLException in case of an error
+     */
+    @Test
+    public void writeManyRecords() throws SQLException {
+        List<MyRecord> records = new ArrayList<>();
+        for (int i = 0; i < 510; i++) {
+            String value = VALUE_A + i;
+            if (i % 7 == 0) {
+                value = null;
+            }
+            records.add(record(value, T1.plusSeconds(i), T2));
+        }
+        jdbcDao.write(TemporalityActionType.CREATE, records);
+        for (MyRecord record : records) {
+            referenceDao.write(TemporalityActionType.CREATE, record);
+        }
+        assertEquals(readAll(REFERENCE_TABLE, false), readAll(JDBC_TABLE, false));
+
+        List<MyRecord> stored = jdbcDao.search(record(null, T1, T2));
+        assertEquals(records.size(), stored.size());
+        stored.forEach(r -> r.setValidTill(r.getValidFrom()));
+        jdbcDao.write(TemporalityActionType.TERMINATE, stored);
+        assertTrue(jdbcDao.search(record(null, T1, T2)).stream().allMatch(r -> r.getValidFrom().equals(r.getValidTill())));
+        assertEquals(records.size(), readAll(JDBC_TABLE, false).size());
+
+        final MyRecord deleted = stored.get(1);
+        jdbcDao.delete(deleted);
+        TemporalityDatabaseException e = assertThrows(TemporalityDatabaseException.class, () -> jdbcDao.write(TemporalityActionType.TERMINATE, stored.subList(0, 3)));
+        assertTrue(e.isRepeatable());
+        jdbcDao.write(TemporalityActionType.UPDATE, stored.subList(0, 3));
+        assertEquals(records.size(), readAll(JDBC_TABLE, false).size());
+        jdbcDao.write(TemporalityActionType.UPDATE, List.of());
+
+        final byte[] data = {1};
+        final List<MyLobRecord> lobs = Arrays.asList(lob(VALUE_A, data, CODE, T1, T2), lob(null, null, CODE, T2, T3), lob(null, null, CODE, T3, T4), lob(VALUE_B, data, CODE, T4, T5));
+        lobDao.write(TemporalityActionType.CREATE, lobs);
+        for (MyLobRecord lob : lobs) {
+            referenceLobDao.write(TemporalityActionType.CREATE, lob);
+        }
+        assertEquals(readLobs(REFERENCE_LOB_TABLE), readLobs(LOB_TABLE));
+    }
+
+
+    /**
+     * If the connection is lost while several records are inserted in auto-commit mode, they can be stored: the error is not repeatable, but
+     * it is for updates.
+     *
+     * @throws SQLException in case of an error
+     */
+    @Test
+    public void connectionLostDuringBatch() throws SQLException {
+        MyRecordJdbcDAO insertFails = new MyRecordJdbcDAO(TestDataSource.newConnections(() -> failAfter(createConnection(), "INSERT", "executeBatch")), null);
+        List<MyRecord> records = List.of(record(VALUE_A, T1, T2), record(VALUE_B, T2, T3));
+        TemporalityDatabaseException e = assertThrows(TemporalityDatabaseException.class, () -> insertFails.write(TemporalityActionType.CREATE, records));
+        assertTrue(e.getMessage().contains("not known"), e.getMessage());
+        assertFalse(e.isRepeatable());
+        assertEquals(2, readAll(JDBC_TABLE, false).size());
+
+        final List<MyRecord> stored = jdbcDao.search(record(null, T1, T3));
+        connection.commit();
+        MyRecordJdbcDAO updateFails = new MyRecordJdbcDAO(TestDataSource.newConnections(() -> failAfter(createConnection(), "UPDATE", "executeBatch")), null);
+        e = assertThrows(TemporalityDatabaseException.class, () -> updateFails.write(TemporalityActionType.UPDATE, stored));
+        assertTrue(e.isRepeatable());
+    }
+
+
+    /**
+     * A number as data key is not the same as a text which only starts with it: MySQL and MariaDB find it, too.
+     *
+     * @throws SQLException in case of an error
+     */
+    @Test
+    public void numberInTextDataKey() throws SQLException {
+        for (String dataKey : new String[] {"1", "01", "1abc", "2"}) {
+            insertRow(jdbcDao, dataKey, VALUE_A, T1, T2);
+        }
+        SqlStatement sql = new SqlStatement().append("SELECT data_key FROM ").append(JDBC_TABLE);
+        if (TemporalityJdbcDialect.MYSQL.equals(TemporalityJdbcDialect.detect(connection))) {
+            // other databases reject this comparison if the column contains another text
+            TemporalityJdbcColumns.read(connection, TemporalityJdbcMapping.of(MyRecord.class), JDBC_TABLE, 0).appendDataKeyEquals(sql.append(" WHERE "), "data_key", 1L);
+        }
+        List<String> same = new ArrayList<>();
+        try (PreparedStatement preparedStatement = sql.prepare(connection, 0); ResultSet resultSet = preparedStatement.executeQuery()) {
+            while (resultSet.next()) {
+                if (TemporalityJdbcColumns.isSameValue(1L, resultSet, 1, resultSet.getMetaData().getColumnType(1), resultSet.getMetaData().getColumnTypeName(1))) {
+                    same.add(resultSet.getString(1));
+                }
+            }
+        }
+        Collections.sort(same);
+        assertEquals(List.of("01", "1"), same);
     }
 
 

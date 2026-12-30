@@ -12,10 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Query timeout for the JDBC handler (default 30 seconds) and optionally for the DAO (default none).
 - The JDBC handler prevents overlaps by concurrent writes of the same data key, with a lock table which it creates itself. `TemporalityLockTable` sets its name (default `temporality_lock`) and whether a missing table is created (default `true`).
 - The JDBC handler rejects databases which are not supported, and `validFrom` and `validTill` columns which do not store an exact point in time, e.g. without time zone.
+- The JDBC handler and `AbstractJdbcDaoService` reject a time as data key which is more precise than microseconds, because databases may round it and records could overlap.
 - `TemporalityDatabaseException` for database errors of the JDBC handler and DAO; `isRepeatable()` tells whether repeating the change can help.
+- Optional `IDAOService.write(TemporalityActionType, List<R>)` to write several records at once; the normalizer uses it. Without an override, `write` is called for each record as before.
 - Optional `IDAOService.getTimestampPrecision()` (default `NANOS`); override it if your storage is less precise.
 - The library is the Java module `com.github.toolarium.temporality.handler`.
-- `TemporalityOverlapCheck` is now part of the API in the package `util`, e.g. to verify a migration; the class in the `impl` package is deprecated.
+- `TemporalityOverlapCheck` is now part of the API in the package `util`, e.g. to verify a migration; the class in the `impl` package is deprecated. `findOverlaps(records, maxOverlaps)` stops at a maximum number of overlaps, for large data.
 
 ### Changed
 - The normalizer no longer writes unchanged records.

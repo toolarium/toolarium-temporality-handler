@@ -26,6 +26,7 @@ import java.time.Instant;
 import java.time.temporal.TemporalUnit;
 import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -223,7 +224,7 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
                 throw new TemporalityDatabaseException("The temporality record is written, but the connection could not be closed: " + e.getMessage(), false, e);
             }
             final boolean temporary = TemporalityJdbcDialect.isTemporary(detectedDialect, e) || (!connected && TemporalityJdbcDialect.isConnectionTemporarilyMissing(detectedDialect, e));
-            if (!temporary && connected) {
+            if (!temporary && connected && !TemporalityJdbcDialect.isConstraintViolation(e)) {
                 // the table may have changed: read the column types again on the next write
                 columnsByTable.remove(mapping.getTableKey());
             }
@@ -548,13 +549,32 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
         if (result == null || result.isOutdated()) {
             result = TemporalityJdbcColumns.read(connection, mapping, mapping.getTableName(), queryTimeoutSeconds);
             result.checkComparable();
-            if (columnsByTable.size() >= MAX_CACHED_TABLES) {
-                // e.g. an application with a table per tenant: they are read again when they are needed
-                columnsByTable.clear();
-            }
-            columnsByTable.put(mapping.getTableKey(), result);
+            putLimited(columnsByTable, mapping.getTableKey(), result, MAX_CACHED_TABLES);
         }
         return result;
+    }
+
+
+    /**
+     * Put an entry into a cache. If the cache is full, other entries are removed for a new key until there is room, e.g. in an application
+     * with a table per tenant; they are read again when they are needed.
+     *
+     * @param cache the cache
+     * @param key the key
+     * @param value the value
+     * @param maxSize the maximum number of entries; simultaneous calls can exceed it by a few
+     * @param <K> the key type
+     * @param <V> the value type
+     */
+    static <K, V> void putLimited(Map<K, V> cache, K key, V value, int maxSize) {
+        if (!cache.containsKey(key)) {
+            Iterator<K> keys = cache.keySet().iterator();
+            while (cache.size() >= maxSize && keys.hasNext()) {
+                keys.next();
+                keys.remove();
+            }
+        }
+        cache.put(key, value);
     }
 
 
