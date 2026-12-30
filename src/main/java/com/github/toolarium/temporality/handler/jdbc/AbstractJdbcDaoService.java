@@ -19,7 +19,6 @@ import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
-import java.time.OffsetDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
@@ -132,26 +131,22 @@ public abstract class AbstractJdbcDaoService<R extends ITemporalityRecord<R, ?, 
      * Update the record, or insert it if it has no primary key or its primary key is not stored.
      *
      * @throws TemporalityDatabaseException in case of a database error, or if a record to terminate is no longer stored
-     * @throws IllegalArgumentException if record is null
+     * @throws IllegalArgumentException if temporalityActionType or record is null
+     * @throws IllegalStateException if the database is not supported, or a validity column does not store an exact point in time
      * @see com.github.toolarium.temporality.handler.IDAOService#write(com.github.toolarium.temporality.handler.TemporalityActionType, java.lang.Object)
      */
     @Override
     public void write(TemporalityActionType temporalityActionType, R record) {
+        checkNotNull("temporalityActionType", temporalityActionType);
         checkNotNull("record", record);
         Object primaryKey = record.getPrimaryKey();
+        boolean autoCommit = false;
+        boolean written = false;
         try (Connection connection = openConnection()) {
+            autoCommit = connection.getAutoCommit();
             if (primaryKey != null) {
-                SqlStatement statement = new SqlStatement().append("UPDATE ").append(tableName).append(" SET ");
-                List<String> columns = getColumns(false);
-                List<Object> values = getValues(connection, record, false);
-                for (int i = 0; i < columns.size(); i++) {
-                    if (i > 0) {
-                        statement.append(COMMA);
-                    }
-                    statement.append(columns.get(i)).append(EQUALS).param(values.get(i));
-                }
-                statement.append(WHERE).append(mapping.getPrimaryKeyColumn()).append(EQUALS).param(primaryKey);
-                if (executeUpdate(connection, statement) > 0) {
+                if (executeUpdate(connection, createUpdate(connection, record), autoCommit, true) > 0) {
+                    written = true;
                     return;
                 }
                 if (TemporalityActionType.TERMINATE.equals(temporalityActionType)) {
@@ -160,11 +155,18 @@ public abstract class AbstractJdbcDaoService<R extends ITemporalityRecord<R, ?, 
                 }
             }
 
-            // insert, with the primary key if the record has one
-            boolean withPrimaryKey = primaryKey != null;
-            executeUpdate(connection, new SqlStatement().append("INSERT INTO ").append(tableName).append(" (").append(String.join(COMMA, getColumns(withPrimaryKey)))
-                                                       .append(") VALUES (").params(getValues(connection, record, withPrimaryKey)).append(")"));
+            if (primaryKey != null) {
+                insertWithPrimaryKey(connection, record, autoCommit);
+            } else {
+                // repeating an insert without primary key could store the record twice
+                executeUpdate(connection, createInsert(connection, record, false), autoCommit, false);
+            }
+            written = true;
         } catch (SQLException e) {
+            if (written) {
+                handleCloseError("written", autoCommit, e);
+                return;
+            }
             throw toException("write", e);
         }
     }
@@ -173,24 +175,57 @@ public abstract class AbstractJdbcDaoService<R extends ITemporalityRecord<R, ?, 
     /**
      * @throws TemporalityDatabaseException in case of a database error
      * @throws IllegalArgumentException if record or its primary key is null
+     * @throws IllegalStateException if the database is not supported, or a validity column does not store an exact point in time
      * @see com.github.toolarium.temporality.handler.IDAOService#delete(java.lang.Object)
      */
     @Override
     public void delete(R record) {
         checkNotNull("record", record);
         checkNotNull("primaryKey of the record", record.getPrimaryKey());
+        boolean autoCommit = false;
+        boolean deleted = false;
         try (Connection connection = openConnection()) {
-            executeUpdate(connection, new SqlStatement().append("DELETE FROM ").append(tableName)
-                                                       .append(WHERE).append(mapping.getPrimaryKeyColumn()).append(EQUALS).param(record.getPrimaryKey()));
+            autoCommit = connection.getAutoCommit();
+            SqlStatement statement = new SqlStatement().append("DELETE FROM ").append(tableName).append(WHERE);
+            getPayloadColumns(connection).appendPrimaryKeyEquals(statement, mapping.getPrimaryKeyColumn(), record.getPrimaryKey());
+            executeUpdate(connection, statement, autoCommit, true);
+            deleted = true;
         } catch (SQLException e) {
+            if (deleted) {
+                handleCloseError("deleted", autoCommit, e);
+                return;
+            }
             throw toException("delete", e);
         }
     }
 
 
     /**
+     * Handle an error while closing the connection after a successful change. In the transaction of the caller it is only logged: the
+     * change is part of the transaction, and a broken connection still fails at the commit.
+     *
+     * @param change the change
+     * @param committed true if the change is committed already
+     * @param e the error
+     * @throws TemporalityDatabaseException if the change is committed already
+     */
+    private void handleCloseError(String change, boolean committed, SQLException e) {
+        if (log.isDebugEnabled()) {
+            log.debug("The connection could not be closed: {}", e.getMessage(), e);
+        }
+        if (committed) {
+            throw new TemporalityDatabaseException("The temporality record is " + change + ", but the connection could not be closed: " + e.getMessage(), false, e);
+        }
+    }
+
+
+    /**
+     * Search all records of the data key. If you override a search method, it must return only records of the requested data key: the
+     * temporality handler does not check it again for this DAO.
+     *
      * @throws TemporalityDatabaseException in case of a database error
      * @throws IllegalArgumentException if recordFilter is null
+     * @throws IllegalStateException if the database is not supported, or a validity column does not store an exact point in time
      * @see com.github.toolarium.temporality.handler.IDAOService#search(java.lang.Object)
      */
     @Override
@@ -204,6 +239,7 @@ public abstract class AbstractJdbcDaoService<R extends ITemporalityRecord<R, ?, 
      *
      * @throws TemporalityDatabaseException in case of a database error
      * @throws IllegalArgumentException if recordFilter is null
+     * @throws IllegalStateException if the database is not supported, or a validity column does not store an exact point in time
      * @see com.github.toolarium.temporality.handler.IDAOService#search(java.lang.Object, java.time.Instant)
      */
     @Override
@@ -235,19 +271,25 @@ public abstract class AbstractJdbcDaoService<R extends ITemporalityRecord<R, ?, 
 
 
     /**
-     * Read a timestamp column as instant.
+     * Read the validFrom or validTill column as instant. Always use this method for them: on MySQL and MariaDB the columns contain
+     * UTC, but the drivers read them in the time zone of the application.
      *
      * @param resultSet the result set
      * @param column the column
      * @return the instant, null if the column is null
      * @throws SQLException in case of an error
+     * @throws IllegalArgumentException if resultSet or column is null
+     * @throws IllegalStateException if the database is not supported
      */
     protected Instant getInstant(ResultSet resultSet, String column) throws SQLException {
-        OffsetDateTime value = resultSet.getObject(column, OffsetDateTime.class);
-        if (value == null) {
-            return null;
+        checkNotNull("resultSet", resultSet);
+        checkNotNull("column", column);
+        TemporalityJdbcDialect currentDialect = dialect;
+        if (currentDialect == null) {
+            // a result set which was not created by this DAO
+            currentDialect = TemporalityJdbcDialect.detect(resultSet.getStatement().getConnection());
         }
-        return value.toInstant();
+        return currentDialect.readTimestamp(resultSet, resultSet.findColumn(column));
     }
 
 
@@ -269,15 +311,29 @@ public abstract class AbstractJdbcDaoService<R extends ITemporalityRecord<R, ?, 
      * Get a connection; the dialect of the database is detected from the first one, to classify its errors.
      *
      * @return the connection
-     * @throws SQLException in case of an error
+     * @throws SQLException in case of an error of the connection
+     * @throws TemporalityDatabaseException if the data source returns no connection
+     * @throws IllegalStateException if the database is not supported
      */
     private Connection openConnection() throws SQLException {
-        Connection connection = dataSource.getConnection();
+        Connection connection;
+        try {
+            connection = dataSource.getConnection();
+        } catch (SQLException e) {
+            if (log.isDebugEnabled()) {
+                log.debug("Could not get a connection for {}: {}", tableName, e.getMessage(), e);
+            }
+            throw new TemporalityDatabaseException("Could not get a connection for the temporality record: " + e.getMessage(), TemporalityJdbcDialect.isConnectionTemporarilyMissing(dialect, e), e);
+        }
         if (dialect == null) {
             try {
                 dialect = TemporalityJdbcDialect.detect(connection);
             } catch (SQLException | RuntimeException e) {
-                connection.close();
+                try {
+                    connection.close();
+                } catch (SQLException closeException) {
+                    e.addSuppressed(closeException);
+                }
                 throw e;
             }
         }
@@ -315,12 +371,12 @@ public abstract class AbstractJdbcDaoService<R extends ITemporalityRecord<R, ?, 
     private List<R> query(Connection connection, Object dataKey, Instant validTillFrom) throws SQLException {
         SqlStatement statement = new SqlStatement().append("SELECT ").append(String.join(COMMA, getColumns(true))).append(" FROM ").append(tableName).append(WHERE);
         getPayloadColumns(connection).appendDataKeyEquals(statement, mapping.getDataKeyColumns().get(0), dataKey);
-        if (validTillFrom != null) {
+        if (validTillFrom != null && !TemporalityJdbcDialect.isTooEarly(validTillFrom)) {
             statement.append(" AND (").append(mapping.getValidTillColumn()).append(" IS NULL OR ").append(mapping.getValidTillColumn()).append(" >= ").param(toJdbcTimestamp(validTillFrom)).append(")");
         }
 
         List<R> result = new ArrayList<>();
-        try (PreparedStatement preparedStatement = prepare(connection, statement); ResultSet resultSet = preparedStatement.executeQuery()) {
+        try (PreparedStatement preparedStatement = prepare(connection, statement); ResultSet resultSet = dialect.queryRecords(preparedStatement)) {
             // the data key follows the primary key, see getColumns
             final ResultSetMetaData metaData = resultSet.getMetaData();
             final int dataKeyType = metaData.getColumnType(DATA_KEY_INDEX);
@@ -333,6 +389,105 @@ public abstract class AbstractJdbcDaoService<R extends ITemporalityRecord<R, ?, 
             }
         }
         return result;
+    }
+
+
+    /**
+     * Insert a record with its primary key. If another transaction has inserted a record with this primary key in the meantime, it
+     * is updated.
+     *
+     * @param connection the connection
+     * @param record the record
+     * @param autoCommit true if the connection is in auto-commit mode
+     * @throws SQLException in case of an error, e.g. if another unique constraint rejects the record
+     */
+    private void insertWithPrimaryKey(Connection connection, R record, boolean autoCommit) throws SQLException {
+        if (TemporalityJdbcDialect.POSTGRESQL.equals(dialect)) {
+            // there an error would abort the whole transaction
+            if (executeUpdate(connection, createInsert(connection, record, true).append(" ON CONFLICT DO NOTHING"), autoCommit, true) > 0
+                    || executeUpdate(connection, createUpdate(connection, record), autoCommit, true) > 0) {
+                return;
+            }
+            // another constraint rejected it: get its error
+            executeUpdate(connection, createInsert(connection, record, true), autoCommit, true);
+            return;
+        }
+        try {
+            executeUpdate(connection, createInsert(connection, record, true), autoCommit, true);
+        } catch (SQLException e) {
+            if (!dialect.isDuplicateKey(e)) {
+                throw e;
+            }
+            if (!autoCommit && isTransactionEnded(connection)) {
+                // the earlier changes of the caller are lost: the update must not hide that
+                throw e;
+            }
+            int updated;
+            try {
+                updated = executeUpdate(connection, createUpdate(connection, record), autoCommit, true);
+            } catch (SQLException updateException) {
+                updateException.addSuppressed(e);
+                throw updateException;
+            }
+            if (updated == 0) {
+                throw e;
+            }
+        }
+    }
+
+
+    /**
+     * Tells whether an error ended the transaction of the caller. SQL Server does that with the setting XACT_ABORT ON.
+     *
+     * @param connection the connection, not in auto-commit mode
+     * @return true if there is no transaction any more
+     * @throws SQLException in case of an error
+     */
+    private boolean isTransactionEnded(Connection connection) throws SQLException {
+        if (!TemporalityJdbcDialect.SQL_SERVER.equals(dialect)) {
+            return false;
+        }
+        try (PreparedStatement preparedStatement = prepare(connection, new SqlStatement().append("SELECT @@TRANCOUNT")); ResultSet resultSet = preparedStatement.executeQuery()) {
+            return resultSet.next() && resultSet.getInt(1) == 0;
+        }
+    }
+
+
+    /**
+     * Create the update of the row with the primary key of a record.
+     *
+     * @param connection the connection
+     * @param record the record
+     * @return the statement
+     * @throws SQLException in case of an error
+     */
+    private SqlStatement createUpdate(Connection connection, R record) throws SQLException {
+        SqlStatement statement = new SqlStatement().append("UPDATE ").append(tableName).append(" SET ");
+        List<String> columns = getColumns(false);
+        List<Object> values = getValues(connection, record, false);
+        for (int i = 0; i < columns.size(); i++) {
+            if (i > 0) {
+                statement.append(COMMA);
+            }
+            statement.append(columns.get(i)).append(EQUALS).param(values.get(i));
+        }
+        getPayloadColumns(connection).appendPrimaryKeyEquals(statement.append(WHERE), mapping.getPrimaryKeyColumn(), record.getPrimaryKey());
+        return statement;
+    }
+
+
+    /**
+     * Create the insert of a record.
+     *
+     * @param connection the connection
+     * @param record the record
+     * @param withPrimaryKey true to insert its primary key, too
+     * @return the statement
+     * @throws SQLException in case of an error
+     */
+    private SqlStatement createInsert(Connection connection, R record, boolean withPrimaryKey) throws SQLException {
+        return new SqlStatement().append("INSERT INTO ").append(tableName).append(" (").append(String.join(COMMA, getColumns(withPrimaryKey)))
+                                 .append(") VALUES (").params(getValues(connection, record, withPrimaryKey)).append(")");
     }
 
 
@@ -378,7 +533,7 @@ public abstract class AbstractJdbcDaoService<R extends ITemporalityRecord<R, ?, 
 
 
     /**
-     * Get the payload columns with their types, read once.
+     * Get the payload columns with their types, read at the first call and then again every ten minutes.
      *
      * @param connection the connection
      * @return the payload columns
@@ -386,7 +541,7 @@ public abstract class AbstractJdbcDaoService<R extends ITemporalityRecord<R, ?, 
      */
     private TemporalityJdbcColumns getPayloadColumns(Connection connection) throws SQLException {
         TemporalityJdbcColumns result = payloadColumns;
-        if (result == null) {
+        if (result == null || result.isOutdated()) {
             result = TemporalityJdbcColumns.read(connection, mapping, tableName, queryTimeoutSeconds);
             payloadColumns = result;
         }
@@ -406,22 +561,46 @@ public abstract class AbstractJdbcDaoService<R extends ITemporalityRecord<R, ?, 
         if (instant == null) {
             return null;
         }
-        return mapping.toJdbcTimestamp(TemporalityJdbcMapping.limit(instant).truncatedTo(mapping.getTimestampPrecision()));
+        return dialect.toJdbcTimestamp(TemporalityJdbcMapping.limit(instant).truncatedTo(mapping.getTimestampPrecision()));
     }
 
 
     /**
-     * Execute an update statement.
+     * Execute an update statement. An error while closing the statement after a successful execution is only logged: the change is
+     * done, and a broken connection still fails at the commit.
      *
      * @param connection the connection
      * @param statement the statement
+     * @param autoCommit true if the connection is in auto-commit mode: if it is lost, the change can be stored already
+     * @param repeatable true if repeating the statement does no harm if the change is stored already
      * @return the number of changed records
      * @throws SQLException in case of an error
+     * @throws TemporalityDatabaseException if it is not known whether the change is stored
      */
-    private int executeUpdate(Connection connection, SqlStatement statement) throws SQLException {
-        try (PreparedStatement preparedStatement = prepare(connection, statement)) {
-            return preparedStatement.executeUpdate();
+    private int executeUpdate(Connection connection, SqlStatement statement, boolean autoCommit, boolean repeatable) throws SQLException {
+        final PreparedStatement preparedStatement = prepare(connection, statement);
+        int result;
+        try {
+            result = preparedStatement.executeUpdate();
+        } catch (SQLException | RuntimeException e) {
+            try {
+                preparedStatement.close();
+            } catch (SQLException closeException) {
+                e.addSuppressed(closeException);
+            }
+            if (autoCommit && e instanceof SQLException && TemporalityJdbcDialect.isConnectionLost((SQLException) e)) {
+                throw new TemporalityDatabaseException("The connection was lost, it is not known whether the change of the temporality record is stored: " + e.getMessage(), repeatable, e);
+            }
+            throw e;
         }
+        try {
+            preparedStatement.close();
+        } catch (SQLException e) {
+            if (log.isDebugEnabled()) {
+                log.debug("Could not close the statement: {}", e.getMessage(), e);
+            }
+        }
+        return result;
     }
 
 
@@ -442,18 +621,21 @@ public abstract class AbstractJdbcDaoService<R extends ITemporalityRecord<R, ?, 
 
 
     /**
-     * Convert a database error into an unchecked exception; the column types are read again on the next call.
+     * Convert a database error into an unchecked exception; if it is not temporary, the column types are read again on the next call.
      *
      * @param action the action
      * @param e the database error
      * @return the exception
      */
     private TemporalityDatabaseException toException(String action, SQLException e) {
-        // the table may have changed: read the column types again
-        payloadColumns = null;
+        final boolean temporary = TemporalityJdbcDialect.isTemporary(dialect, e);
+        if (!temporary) {
+            // the table may have changed: read the column types again
+            payloadColumns = null;
+        }
         if (log.isDebugEnabled()) {
             log.debug("Could not {} in {}: {}", action, tableName, e.getMessage(), e);
         }
-        return new TemporalityDatabaseException("Could not " + action + " the temporality record: " + e.getMessage(), TemporalityJdbcDialect.isTemporary(dialect, e), e);
+        return new TemporalityDatabaseException("Could not " + action + " the temporality record: " + e.getMessage(), temporary, e);
     }
 }

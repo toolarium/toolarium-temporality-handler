@@ -17,7 +17,8 @@ import java.util.function.Function;
 
 
 /**
- * Priority rules for the normalizer timeline, as comparators with the highest priority first.
+ * Priority rules for the normalizer timeline, as comparators with the highest priority first. A record without validFrom has the
+ * lowest priority; the comparators of records reject a {@code null} record with an {@link IllegalArgumentException}.
  */
 public final class TemporalityPriority {
 
@@ -37,7 +38,7 @@ public final class TemporalityPriority {
      * @return the record order, the highest priority first
      */
     public static <R extends ITemporalityRecord<R, ?, ?>> Comparator<R> latestStart() {
-        return Comparator.comparing(ITemporalityRecord::getValidFrom, Comparator.reverseOrder());
+        return Comparator.comparing((R record) -> checkRecord(record).getValidFrom(), Comparator.nullsLast(Comparator.reverseOrder()));
     }
 
 
@@ -53,7 +54,7 @@ public final class TemporalityPriority {
      * @param <R> the record type
      * @param <G> the group type
      * @return the group order, the highest priority first
-     * @throws IllegalArgumentException if records, group, now or tieBreaker is null
+     * @throws IllegalArgumentException if records, group, now or tieBreaker is null, or records contains null
      */
     public static <R extends ITemporalityRecord<R, ?, ?>, G> Comparator<G> groupsByCurrentStart(Collection<R> records, Function<R, G> group, Instant now, Comparator<G> tieBreaker) {
         if (records == null) {
@@ -71,6 +72,7 @@ public final class TemporalityPriority {
 
         Map<G, Instant> currentStart = new HashMap<>();
         for (R record : records) {
+            checkRecord(record);
             // validTill null is open-ended; validFrom <= now < validTill also excludes records with zero length
             boolean currentlyValid = record.getValidFrom() != null && !record.getValidFrom().isAfter(now)
                 && (record.getValidTill() == null || record.getValidTill().isAfter(now));
@@ -119,7 +121,23 @@ public final class TemporalityPriority {
             throw new IllegalArgumentException("groupOrder must not be null");
         }
 
-        Comparator<R> byGroupComparator = Comparator.comparing(group, groupOrder);
-        return byGroupComparator.thenComparing(ITemporalityRecord::getValidFrom, Comparator.reverseOrder());
+        Comparator<R> byGroupComparator = Comparator.comparing((R record) -> group.apply(checkRecord(record)), groupOrder);
+        return byGroupComparator.thenComparing(latestStart());
+    }
+
+
+    /**
+     * Reject a null record.
+     *
+     * @param record the record
+     * @param <R> the record type
+     * @return the record
+     * @throws IllegalArgumentException if record is null
+     */
+    private static <R> R checkRecord(R record) {
+        if (record == null) {
+            throw new IllegalArgumentException("record must not be null");
+        }
+        return record;
     }
 }

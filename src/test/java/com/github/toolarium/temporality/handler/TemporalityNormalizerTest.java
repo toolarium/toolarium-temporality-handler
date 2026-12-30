@@ -41,8 +41,7 @@ public class TemporalityNormalizerTest {
     public void normalizeNullRecordsThrows() {
         ITemporalityNormalizer normalizer = TemporalityHandlerFactory.getInstance().getTemporalityNormalizer();
         MyRecordDAO store = new MyRecordDAO();
-        assertThrows(IllegalArgumentException.class,
-            () -> normalizer.normalize(null, store));
+        assertEquals("records must not be null", assertThrows(IllegalArgumentException.class, () -> normalizer.normalize(null, store)).getMessage());
     }
 
 
@@ -53,8 +52,7 @@ public class TemporalityNormalizerTest {
     public void normalizeNullDaoServiceThrows() {
         ITemporalityNormalizer normalizer = TemporalityHandlerFactory.getInstance().getTemporalityNormalizer();
         List<MyRecord> records = new ArrayList<>();
-        assertThrows(IllegalArgumentException.class,
-            () -> normalizer.normalize(records, null));
+        assertEquals("daoService must not be null", assertThrows(IllegalArgumentException.class, () -> normalizer.normalize(records, null)).getMessage());
     }
 
 
@@ -66,8 +64,19 @@ public class TemporalityNormalizerTest {
         ITemporalityNormalizer normalizer = TemporalityHandlerFactory.getInstance().getTemporalityNormalizer();
         MyRecordDAO store = new MyRecordDAO();
         List<MyRecord> records = new ArrayList<>();
-        assertThrows(IllegalArgumentException.class,
-            () -> normalizer.normalize(records, store, null));
+        assertEquals("priority must not be null", assertThrows(IllegalArgumentException.class, () -> normalizer.normalize(records, store, null)).getMessage());
+    }
+
+
+    /**
+     * A null record in the list must throw.
+     */
+    @Test
+    public void normalizeNullElementThrows() {
+        ITemporalityNormalizer normalizer = TemporalityHandlerFactory.getInstance().getTemporalityNormalizer();
+        MyRecordDAO store = new MyRecordDAO();
+        List<MyRecord> records = Arrays.asList(new MyRecord(1L, KEY, VAL_A, T0, T2), null);
+        assertEquals("records must not contain null", assertThrows(IllegalArgumentException.class, () -> normalizer.normalize(records, store)).getMessage());
     }
 
 
@@ -316,9 +325,10 @@ public class TemporalityNormalizerTest {
         TemporalityHandlerFactory factory = TemporalityHandlerFactory.getInstance();
         Instant max = factory.getMaxValidTill();
         MyRecordDAO store = new MyRecordDAO();
-        factory.getTemporalityNormalizer().normalize(list(new MyRecord(1L, KEY, VAL_A, max, null), new MyRecord(2L, KEY, VAL_B, max, max)), store);
+        Instant later = max.plusSeconds(1);
+        factory.getTemporalityNormalizer().normalize(list(new MyRecord(1L, KEY, VAL_A, max, null), new MyRecord(2L, KEY, VAL_B, max, max), new MyRecord(3L, KEY, VAL_B, later, later)), store);
 
-        // the second one is terminated already
+        // the others are terminated already
         assertEquals(1, store.getTerminated().size());
         assertEquals(Long.valueOf(1L), store.getTerminated().get(0).getPrimaryKey());
         assertEquals(max, store.getTerminated().get(0).getValidTill());

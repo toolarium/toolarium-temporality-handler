@@ -6,6 +6,7 @@
 package com.github.toolarium.temporality.handler.impl.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -63,6 +64,17 @@ public class TemporalityJdbcMappingTest {
 
 
     /**
+     * Two record classes with other validity columns of the same table do not share the checked column types.
+     */
+    @Test
+    public void otherValidityColumns() {
+        final TemporalityJdbcMapping mapping = TemporalityJdbcMapping.of(DayRecord.class);
+        assertNotEquals(mapping.getTableKey(), TemporalityJdbcMapping.of(OtherFromRecord.class).getTableKey());
+        assertNotEquals(mapping.getTableKey(), TemporalityJdbcMapping.of(OtherTillRecord.class).getTableKey());
+    }
+
+
+    /**
      * A record class with a precision which is too long.
      */
     @TemporalityTable(value = "month_record", precision = ChronoUnit.MONTHS)
@@ -75,6 +87,26 @@ public class TemporalityJdbcMappingTest {
      */
     @TemporalityTable(value = "day_record", precision = ChronoUnit.DAYS)
     private static final class DayRecord {
+        @TemporalityColumn("payload")
+        private String payload;
+    }
+
+
+    /**
+     * A record class with the table of {@link DayRecord}, but another validFrom column.
+     */
+    @TemporalityTable(value = "day_record", validFrom = "other_from")
+    private static final class OtherFromRecord {
+        @TemporalityColumn("payload")
+        private String payload;
+    }
+
+
+    /**
+     * A record class with the table of {@link DayRecord}, but another validTill column.
+     */
+    @TemporalityTable(value = "day_record", validTill = "other_till")
+    private static final class OtherTillRecord {
         @TemporalityColumn("payload")
         private String payload;
     }

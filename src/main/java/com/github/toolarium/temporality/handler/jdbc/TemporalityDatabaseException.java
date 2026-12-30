@@ -30,10 +30,12 @@ public class TemporalityDatabaseException extends RuntimeException {
 
     /**
      * Tells whether the change can succeed when it is repeated: it failed because of a conflict with another transaction or
-     * because of a timeout or a lost connection. If the change was part of a transaction of the caller, roll it back and repeat the whole
-     * transaction.
+     * because of a timeout, a lost connection or an overloaded database. If the change was part of a transaction of the caller, roll it back and repeat the whole
+     * transaction. If the connection was lost during the commit, the change can be stored already; the result is true only if
+     * repeating it then does no harm.
      *
-     * @return true if it can succeed when it is repeated; false for any other error, e.g. a missing table, or if the message says that the record is written
+     * @return true if it can succeed when it is repeated; false for any other error, e.g. a missing table, if the record is written, or if this is not known and
+     *         repeating could store it twice
      */
     public boolean isRepeatable() {
         return repeatable;

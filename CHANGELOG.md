@@ -9,15 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - JDBC handler which works directly in the database: `TemporalityHandlerFactory.getTemporalityJdbcHandler(DataSource)`, for PostgreSQL, Oracle, MySQL, MariaDB, SQL Server and H2.
 - `@TemporalityTable` and `@TemporalityColumn` describe the table of a record class; `AbstractJdbcDaoService` is a ready-made DAO based on them.
-- Optional query timeout for the JDBC handler and DAO (default none).
-- Optional lock table for concurrent writes, set with `@TemporalityTable(lockTable = "...")` (default none).
+- Query timeout for the JDBC handler (default 30 seconds) and optionally for the DAO (default none).
+- The JDBC handler prevents overlaps by concurrent writes of the same data key, with a lock table which it creates itself. `TemporalityLockTable` sets its name (default `temporality_lock`) and whether a missing table is created (default `true`).
+- The JDBC handler rejects databases which are not supported, and `validFrom` and `validTill` columns which do not store an exact point in time, e.g. without time zone.
 - `TemporalityDatabaseException` for database errors of the JDBC handler and DAO; `isRepeatable()` tells whether repeating the change can help.
 - Optional `IDAOService.getTimestampPrecision()` (default `NANOS`); override it if your storage is less precise.
 - The library is the Java module `com.github.toolarium.temporality.handler`.
+- `TemporalityOverlapCheck` is now part of the API in the package `util`, e.g. to verify a migration; the class in the `impl` package is deprecated.
 
 ### Changed
 - The normalizer no longer writes unchanged records.
 - New records are always saved with a new primary key. If you assign primary keys yourself, do it in the DAO.
+- `writeTemporalityRecord` throws an `IllegalStateException` if `IDAOService.search` returns a stored record without primary key; before, overlapping records could be saved.
 - On the module path, the `impl` classes are no longer accessible; use `TemporalityHandlerFactory` and `ITemporalityHandler.DEFAULT_MAX_VALID_TILL`.
 
 ### Fixed
@@ -25,7 +28,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Stored records without `validFrom` were deleted or shortened by a write.
 - A new record was stored several times if stored records with the same `validFrom` already overlapped; now it is stored once, and only the record which ends last keeps its rest.
 - `TemporalityPriority.groupsByCurrentStart` ignored open-ended records.
+- The orders of `TemporalityPriority` failed for records without `validFrom`; now they have the lowest priority.
+- The normalizer could insert records of zero length if the storage is less precise than the validity.
+- The normalizer dropped records without primary key and without a usable validity silently; now it logs their number as a warning.
 - The normalizer left an open-ended record which starts exactly at the maximum `validTill` open; now it is terminated.
+- The normalizer terminated unchanged records with an array as primary key, e.g. `byte[]`.
+- Stored records were ignored if the data key is a `byte[]`, or the same number or time in another notation; overlapping records could be saved.
 
 ## [ 1.1.2 ] - 2026-12-19
 ### Added

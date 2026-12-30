@@ -10,7 +10,9 @@ import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.github.toolarium.temporality.handler.impl.TemporalityHandlerImpl;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.Month;
@@ -18,8 +20,11 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 
 
 /**
@@ -234,7 +239,7 @@ public class TemporalityHandlerTest {
         TemporalityHandlerFactory.getInstance()
                 .getTemporalityHandler()
                 .writeTemporalityRecord(new MyRecord(KEY + i,
-                                                    VALUE + i,
+                                                    NEW,
                                                     referenceTimestamp.plus(4, ChronoUnit.DAYS),
                                                     Instant.MAX),
                                        daoService);
@@ -245,7 +250,7 @@ public class TemporalityHandlerTest {
         List<MyRecord> recordList = ((MyRecordDAO)daoService).getData().get(KEY2);
         assertEquals(recordList.size(), 2);
         assertEquals("key2 / value2 / 2014-05-26T13:11:10Z - 2014-05-30T13:11:10Z", recordList.get(0).toString());
-        assertEquals("key2 / value2 / 2014-05-30T13:11:10Z - 9999-12-31T12:00:00Z", recordList.get(1).toString());
+        assertEquals("key2 / new / 2014-05-30T13:11:10Z - 9999-12-31T12:00:00Z", recordList.get(1).toString());
     }
 
 
@@ -267,7 +272,7 @@ public class TemporalityHandlerTest {
         TemporalityHandlerFactory.getInstance()
                 .getTemporalityHandler()
                 .writeTemporalityRecord(new MyRecord(KEY + i,
-                                                    VALUE + i,
+                                                    NEW,
                                                     referenceTimestamp.minus(1, ChronoUnit.DAYS),
                                                     referenceTimestamp.plus(1, ChronoUnit.DAYS)),
                                        daoService);
@@ -278,7 +283,7 @@ public class TemporalityHandlerTest {
         List<MyRecord> recordList = ((MyRecordDAO)daoService).getData().get(KEY2);
         assertEquals(recordList.size(), 2);
         assertEquals("key2 / value2 / 2014-05-27T13:11:10Z - 9999-12-31T12:00:00Z", recordList.get(0).toString());
-        assertEquals("key2 / value2 / 2014-05-25T13:11:10Z - 2014-05-27T13:11:10Z", recordList.get(1).toString());
+        assertEquals("key2 / new / 2014-05-25T13:11:10Z - 2014-05-27T13:11:10Z", recordList.get(1).toString());
     }
 
     /**
@@ -307,7 +312,7 @@ public class TemporalityHandlerTest {
         TemporalityHandlerFactory.getInstance()
                 .getTemporalityHandler()
                 .writeTemporalityRecord(new MyRecord(KEY + i,
-                                                    VALUE + i,
+                                                    NEW,
                                                     referenceTimestamp.minus(1, ChronoUnit.DAYS),
                                                     referenceTimestamp.plus(1, ChronoUnit.DAYS)),
                                        daoService);
@@ -317,7 +322,7 @@ public class TemporalityHandlerTest {
 
         List<MyRecord> recordList = ((MyRecordDAO)daoService).getData().get(KEY2);
         assertEquals(recordList.size(), 1);
-        assertEquals("key2 / value2 / 2014-05-25T13:11:10Z - 2014-05-27T13:11:10Z", recordList.get(0).toString());
+        assertEquals("key2 / new / 2014-05-25T13:11:10Z - 2014-05-27T13:11:10Z", recordList.get(0).toString());
     }
 
 
@@ -542,26 +547,21 @@ public class TemporalityHandlerTest {
         Instant mid       = DateTimeFormatter.ISO_DATE_TIME.parse("2050-01-01T00:00:00Z", Instant::from);
         Instant future    = DateTimeFormatter.ISO_DATE_TIME.parse("2060-01-01T00:00:00Z", Instant::from);
 
-        TemporalityHandlerFactory.getInstance().setMaxValidTill(customMax);
-        try {
-            IDAOService<MyRecord> daoService = new MyRecordDAO();
+        TemporalityHandlerImpl handler = new TemporalityHandlerImpl();
+        handler.setMaxValidTill(customMax);
+        IDAOService<MyRecord> daoService = new MyRecordDAO();
 
-            // manually-inserted future entry with too-large validTill
-            daoService.write(TemporalityActionType.CREATE, new MyRecord(SMTP_HOST, "future", future, Instant.MAX));
+        // manually-inserted future entry with too-large validTill
+        daoService.write(TemporalityActionType.CREATE, new MyRecord(SMTP_HOST, "future", future, Instant.MAX));
 
-            // new write ends before the future entry starts → Case C keeps it, but validTill must be capped in DB
-            TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-                    .writeTemporalityRecord(new MyRecord(SMTP_HOST, VAL_A, start, mid), daoService);
+        // new write ends before the future entry starts → Case C keeps it, but validTill must be capped in DB
+        handler.writeTemporalityRecord(new MyRecord(SMTP_HOST, VAL_A, start, mid), daoService);
 
-            List<MyRecord> recordList = ((MyRecordDAO)daoService).getData().get(SMTP_HOST);
-            assertEquals(2, recordList.size());
-            // future entry must now have capped validTill in the DB
-            assertEquals("smtpHost / future / 2060-01-01T00:00:00Z - 2099-12-31T00:00:00Z", recordList.get(0).toString());
-            assertEquals("smtpHost / a / 2026-01-01T00:00:00Z - 2050-01-01T00:00:00Z", recordList.get(1).toString());
-        } finally {
-            TemporalityHandlerFactory.getInstance().setMaxValidTill(
-                    DateTimeFormatter.ISO_DATE_TIME.parse("9999-12-31T12:00:00Z", Instant::from));
-        }
+        List<MyRecord> recordList = ((MyRecordDAO)daoService).getData().get(SMTP_HOST);
+        assertEquals(2, recordList.size());
+        // future entry must now have capped validTill in the DB
+        assertEquals("smtpHost / future / 2060-01-01T00:00:00Z - 2099-12-31T00:00:00Z", recordList.get(0).toString());
+        assertEquals("smtpHost / a / 2026-01-01T00:00:00Z - 2050-01-01T00:00:00Z", recordList.get(1).toString());
     }
 
 
@@ -575,33 +575,31 @@ public class TemporalityHandlerTest {
         Instant beyond    = DateTimeFormatter.ISO_DATE_TIME.parse("2150-01-01T00:00:00Z", Instant::from);
         Instant start     = DateTimeFormatter.ISO_DATE_TIME.parse(NOW_DATE, Instant::from);
 
-        TemporalityHandlerFactory.getInstance().setMaxValidTill(customMax);
-        try {
-            IDAOService<MyRecord> daoService = new MyRecordDAO();
+        TemporalityHandlerImpl handler = new TemporalityHandlerImpl();
+        handler.setMaxValidTill(customMax);
+        IDAOService<MyRecord> daoService = new MyRecordDAO();
 
-            // simulate a manually-inserted entry whose validFrom is beyond maxValidTill
-            daoService.write(TemporalityActionType.CREATE, new MyRecord(SMTP_HOST, "stale", beyond, Instant.MAX));
+        // simulate a manually-inserted entry whose validFrom is beyond maxValidTill
+        daoService.write(TemporalityActionType.CREATE, new MyRecord(SMTP_HOST, "stale", beyond, Instant.MAX));
 
-            // a normal write must clean up the out-of-range entry
-            TemporalityHandlerFactory.getInstance().getTemporalityHandler()
-                    .writeTemporalityRecord(new MyRecord(SMTP_HOST, VAL_A, start, customMax), daoService);
+        // a normal write must clean up the out-of-range entry
+        handler.writeTemporalityRecord(new MyRecord(SMTP_HOST, VAL_A, start, customMax), daoService);
 
-            List<MyRecord> recordList = ((MyRecordDAO)daoService).getData().get(SMTP_HOST);
-            assertEquals(1, recordList.size());
-            assertEquals("smtpHost / a / 2026-01-01T00:00:00Z - 2099-12-31T00:00:00Z", recordList.get(0).toString());
-        } finally {
-            TemporalityHandlerFactory.getInstance().setMaxValidTill(
-                    DateTimeFormatter.ISO_DATE_TIME.parse("9999-12-31T12:00:00Z", Instant::from));
-        }
+        List<MyRecord> recordList = ((MyRecordDAO)daoService).getData().get(SMTP_HOST);
+        assertEquals(1, recordList.size());
+        assertEquals("smtpHost / a / 2026-01-01T00:00:00Z - 2099-12-31T00:00:00Z", recordList.get(0).toString());
     }
 
 
     /**
      * The canonical max date can be overridden via the factory; records with validTill beyond the
-     * custom max are capped accordingly, and the default is restored afterwards.
+     * custom max are capped accordingly, and the previous value is restored afterwards. No other test runs at the same time, because
+     * they share the factory.
      */
     @Test
+    @ResourceLock(Resources.GLOBAL)
     public void customMaxValidTillIsRespected() {
+        final Instant previousMax = TemporalityHandlerFactory.getInstance().getMaxValidTill();
         Instant customMax = DateTimeFormatter.ISO_DATE_TIME.parse("2099-12-31T00:00:00Z", Instant::from);
         Instant beyond    = DateTimeFormatter.ISO_DATE_TIME.parse("2150-01-01T00:00:00Z", Instant::from);
         Instant start     = DateTimeFormatter.ISO_DATE_TIME.parse(NOW_DATE, Instant::from);
@@ -616,8 +614,7 @@ public class TemporalityHandlerTest {
             assertEquals(1, recordList.size());
             assertEquals("smtpHost / a / 2026-01-01T00:00:00Z - 2099-12-31T00:00:00Z", recordList.get(0).toString());
         } finally {
-            TemporalityHandlerFactory.getInstance().setMaxValidTill(
-                    DateTimeFormatter.ISO_DATE_TIME.parse("9999-12-31T12:00:00Z", Instant::from));
+            TemporalityHandlerFactory.getInstance().setMaxValidTill(previousMax);
         }
     }
 
@@ -647,8 +644,9 @@ public class TemporalityHandlerTest {
     @Test
     public void writeNullRecordThrows() {
         IDAOService<MyRecord> daoService = new MyRecordDAO();
-        assertThrows(IllegalArgumentException.class, () ->
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () ->
             TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporalityRecord(null, daoService));
+        assertEquals("record must not be null", e.getMessage());
     }
 
 
@@ -658,8 +656,9 @@ public class TemporalityHandlerTest {
     @Test
     public void writeNullDaoServiceThrows() {
         MyRecord record = new MyRecord(KEY, VALUE, referenceTimestamp, Instant.MAX);
-        assertThrows(IllegalArgumentException.class, () ->
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () ->
             TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporalityRecord(record, null));
+        assertEquals("daoService must not be null", e.getMessage());
     }
 
 
@@ -670,8 +669,9 @@ public class TemporalityHandlerTest {
     public void writeRecordWithNullValidFromThrows() {
         IDAOService<MyRecord> daoService = new MyRecordDAO();
         MyRecord record = new MyRecord(KEY, VALUE, null, Instant.MAX);
-        assertThrows(IllegalArgumentException.class, () ->
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () ->
             TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporalityRecord(record, daoService));
+        assertEquals("validFrom must not be null", e.getMessage());
     }
 
 
@@ -682,8 +682,9 @@ public class TemporalityHandlerTest {
     public void writeRecordWithNullValidTillThrows() {
         IDAOService<MyRecord> daoService = new MyRecordDAO();
         MyRecord record = new MyRecord(KEY, VALUE, referenceTimestamp, null);
-        assertThrows(IllegalArgumentException.class, () ->
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () ->
             TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporalityRecord(record, daoService));
+        assertEquals("validTill must not be null", e.getMessage());
     }
 
 
@@ -781,6 +782,40 @@ public class TemporalityHandlerTest {
         MyRecord record = new MyRecord(KEY, VALUE, referenceTimestamp, Instant.MAX);
         int result = TemporalityHandlerFactory.getInstance().getTemporalityHandler().writeTemporalityRecord(record, daoService);
         assertEquals(1, result);
+    }
+
+
+    /**
+     * A stored record without primary key, or null instead of a record, is rejected before anything is changed. A record of another data
+     * key is ignored, also without primary key.
+     */
+    @Test
+    public void invalidSearchResultIsRejected() {
+        final Instant end = referenceTimestamp.plus(2, ChronoUnit.DAYS);
+        final MyRecord valid = new MyRecord(1L, KEY, VALUE, referenceTimestamp, end);
+        final List<MyRecord> stored = new ArrayList<>();
+        MyRecordDAO daoService = new MyRecordDAO() {
+            /**
+             * @see com.github.toolarium.temporality.handler.IDAOService#search(java.lang.Object)
+             */
+            @Override
+            public synchronized List<MyRecord> search(MyRecord recordFilter) {
+                return stored;
+            }
+        };
+        final MyRecord record = new MyRecord(KEY, VALUE + NEW, referenceTimestamp.plus(1, ChronoUnit.DAYS), end);
+        final ITemporalityHandler handler = TemporalityHandlerFactory.getInstance().getTemporalityHandler();
+        for (MyRecord invalid : new MyRecord[] {null, new MyRecord(KEY, VALUE, referenceTimestamp, end)}) {
+            stored.clear();
+            stored.addAll(Arrays.asList(invalid, valid));
+            IllegalStateException e = assertThrows(IllegalStateException.class, () -> handler.writeTemporalityRecord(record, daoService));
+            assertTrue(e.getMessage().startsWith("The search of the DAO must"), e.getMessage());
+            assertEquals(0, daoService.getNumberOfRecords());
+        }
+
+        stored.clear();
+        stored.addAll(Arrays.asList(new MyRecord("other", VALUE, referenceTimestamp, end), valid));
+        assertEquals(2, handler.writeTemporalityRecord(record, daoService));
     }
 
 
@@ -975,7 +1010,7 @@ public class TemporalityHandlerTest {
 
 
     /**
-     * Both Instant.MAX and near-max (Dec-31-9999) are accepted as open-ended sentinel values and
+     * Both Instant.MAX and near-max (a later time on Dec-31-9999) are accepted as open-ended sentinel values and
      * normalised to the canonical DB max (9999-12-31T12:00:00Z) before any logic runs.
      * A new record whose validTill is near-max therefore fully supersedes an existing future record
      * (Case G), leaving exactly one value at every point in time.
@@ -985,7 +1020,7 @@ public class TemporalityHandlerTest {
         IDAOService<MyRecord> daoService = new MyRecordDAO();
         Instant t1 = referenceTimestamp;
         Instant t2 = t1.plus(2, ChronoUnit.DAYS);
-        Instant nearMax = LocalDateTime.of(9999, Month.DECEMBER, 31, 12, 0, 0).toInstant(ZoneOffset.UTC);
+        Instant nearMax = LocalDateTime.of(9999, Month.DECEMBER, 31, 23, 59, 59).toInstant(ZoneOffset.UTC);
 
         // existing written with Instant.MAX, normalised to canonical max on read
         TemporalityHandlerFactory.getInstance().getTemporalityHandler()

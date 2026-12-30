@@ -32,5 +32,5 @@ dependencies {
     integrationImplementation 'com.oracle.database.jdbc:ojdbc11:23.26.3.0.0'
     integrationImplementation 'com.mysql:mysql-connector-j:9.3.0'
     integrationImplementation 'org.mariadb.jdbc:mariadb-java-client:3.5.3'
-    integrationImplementation 'com.microsoft.sqlserver:mssql-jdbc:12.10.0.jre11'
+    integrationImplementation 'com.microsoft.sqlserver:mssql-jdbc:12.10.2.jre11'
 }

@@ -10,8 +10,12 @@ import com.github.toolarium.temporality.handler.ITemporalityHandler;
 import com.github.toolarium.temporality.handler.ITemporalityNormalizer;
 import com.github.toolarium.temporality.handler.ITemporalityRecord;
 import com.github.toolarium.temporality.handler.TemporalityActionType;
+import com.github.toolarium.temporality.handler.impl.AbstractTemporalityHandler;
+import com.github.toolarium.temporality.handler.impl.TemporalityKeys;
+import com.github.toolarium.temporality.handler.util.TemporalityOverlapCheck;
 import com.github.toolarium.temporality.handler.util.TemporalityPriority;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -20,15 +24,17 @@ import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.function.Supplier;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 
 /**
  * Default implementation of {@link ITemporalityNormalizer}.
  */
 public final class TemporalityNormalizerImpl implements ITemporalityNormalizer {
+    private static final Logger log = LoggerFactory.getLogger(TemporalityNormalizerImpl.class);
     private final Supplier<Instant> maxValidTillSupplier;
 
 
@@ -78,32 +84,53 @@ public final class TemporalityNormalizerImpl implements ITemporalityNormalizer {
         if (priority == null) {
             throw new IllegalArgumentException("priority must not be null");
         }
+        for (R record : records) {
+            if (record == null) {
+                throw new IllegalArgumentException("records must not contain null");
+            }
+        }
         if (!records.isEmpty()) {
             Object dataKey = records.get(0).getDataKey();
             for (R record : records) {
-                if (!Objects.equals(dataKey, record.getDataKey())) {
+                if (!TemporalityKeys.isSame(dataKey, record.getDataKey())) {
                     throw new IllegalArgumentException("records must all have the same data key");
                 }
             }
         }
 
         // Work on copies where needed, the input records are never modified: an open-ended (null) validTill or one
-        // after the maximum is treated as ending at the maximum, like the temporality handler does.
-        Instant maxValidTill = maxValidTillSupplier.get();
+        // after the maximum is treated as ending at the maximum, like the temporality handler does. An already terminated
+        // record (validTill == validFrom) is not capped, otherwise it would be terminated again.
+        final ChronoUnit precision = AbstractTemporalityHandler.getPrecision(daoService);
+        final Instant maxValidTill = AbstractTemporalityHandler.getStorableMaximum(daoService, maxValidTillSupplier.get());
         List<R> working = new ArrayList<>(records.size());
         Set<R> cappedRecords = Collections.newSetFromMap(new IdentityHashMap<>());
-        for (R record : records) {
-            if (record.getValidTill() == null || record.getValidTill().isAfter(maxValidTill)) {
-                R capped = record.clone();
-                capped.setValidTill(maxValidTill);
-                working.add(capped);
-                cappedRecords.add(capped);
-            } else {
-                working.add(record);
+        int ignored = 0;
+        Map<R, R> exactRecords = new IdentityHashMap<>();
+        for (R input : records) {
+            R exact = input;
+            if (exact.getValidTill() == null || (exact.getValidTill().isAfter(maxValidTill) && !exact.getValidTill().equals(exact.getValidFrom()))) {
+                exact = input.clone();
+                exact.setValidTill(maxValidTill);
+            }
+            final R record = truncateNewRecord(exact, precision);
+            exactRecords.put(record, exact);
+            if (exact != input) {
+                cappedRecords.add(record);
+            }
+            working.add(record);
+            if (record.getPrimaryKey() == null && (record.getValidFrom() == null || !record.getValidFrom().isBefore(maxValidTill)
+                    || !record.getValidFrom().isBefore(record.getValidTill()))) {
+                ignored++;
             }
         }
 
-        List<R> timeline = TemporalityTimeline.compute(working, priority);
+        if (ignored > 0) {
+            log.warn("Ignored {} records without primary key, because they have no usable validity.", ignored);
+        }
+
+        // the priority compares the records before the truncation: otherwise nearly equal starts would become equal
+        List<R> timeline = TemporalityTimeline.compute(working, (a, b) -> priority.compare(exactRecords.get(a), exactRecords.get(b)));
 
         // The timeline must be overlap-free; checked before any DAO write, so a failure leaves the store untouched.
         List<Map.Entry<R, R>> overlaps = findAdjacentOverlaps(timeline);
@@ -115,7 +142,7 @@ public final class TemporalityNormalizerImpl implements ITemporalityNormalizer {
         Set<Object> keptKeys = new HashSet<>();
         for (R segment : timeline) {
             if (segment.getPrimaryKey() != null) {
-                keptKeys.add(segment.getPrimaryKey());
+                keptKeys.add(TemporalityKeys.toComparable(segment.getPrimaryKey()));
             }
         }
 
@@ -124,7 +151,7 @@ public final class TemporalityNormalizerImpl implements ITemporalityNormalizer {
             if (record.getPrimaryKey() == null) {
                 continue;
             }
-            if (keptKeys.contains(record.getPrimaryKey())) {
+            if (keptKeys.contains(TemporalityKeys.toComparable(record.getPrimaryKey()))) {
                 if (cappedRecords.contains(record)) {
                     daoService.write(TemporalityActionType.UPDATE, record);
                 }
@@ -149,6 +176,30 @@ public final class TemporalityNormalizerImpl implements ITemporalityNormalizer {
                 daoService.write(TemporalityActionType.CREATE, segment);
             }
         }
+    }
+
+
+    /**
+     * Truncate the validity of a record which is not stored yet to the precision of the storage; stored records have it already.
+     *
+     * @param record the record, with a validTill
+     * @param precision the precision of the storage
+     * @param <R> the record type
+     * @return the record if nothing changes, otherwise a truncated copy
+     */
+    private static <R extends ITemporalityRecord<R, ?, ?>> R truncateNewRecord(R record, ChronoUnit precision) {
+        if (record.getPrimaryKey() != null || record.getValidFrom() == null) {
+            return record;
+        }
+        final Instant validFrom = record.getValidFrom().truncatedTo(precision);
+        final Instant validTill = record.getValidTill().truncatedTo(precision);
+        if (validFrom.equals(record.getValidFrom()) && validTill.equals(record.getValidTill())) {
+            return record;
+        }
+        R result = record.clone();
+        result.setValidFrom(validFrom);
+        result.setValidTill(validTill);
+        return result;
     }
 
 

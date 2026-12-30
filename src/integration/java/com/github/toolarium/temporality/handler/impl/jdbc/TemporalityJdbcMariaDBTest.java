@@ -25,7 +25,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 public class TemporalityJdbcMariaDBTest extends AbstractTemporalityJdbcParityTest {
 
     @Container
-    private static final MariaDBContainer<?> MARIADB = new MariaDBContainer<>("mariadb:11").withCommand("--default-time-zone=+00:00");
+    private static final MariaDBContainer<?> MARIADB = new MariaDBContainer<>("mariadb:11.8.10").withCommand("--default-time-zone=+00:00");
 
 
     /**

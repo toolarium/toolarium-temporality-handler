@@ -18,6 +18,10 @@ import java.time.Instant;
  * compares only the primary key (a common JPA pattern) makes changed records look identical, and their
  * writes are silently skipped. {@link Object#hashCode()} must be consistent with {@code equals}.</p>
  *
+ * <p><b>Data key type:</b> data keys are compared by their value. An own class as data key must implement {@code equals} and
+ * {@code hashCode} by value; otherwise the stored records are not found, and overlapping records are saved. Arrays,
+ * {@code BigDecimal} and {@code OffsetDateTime} need nothing special.</p>
+ *
  * @param <R> the generic record type.
  * @param <P> the generic primary type.
  * @param <D> the generic data key type.
@@ -41,9 +45,11 @@ public interface ITemporalityRecord<R, P, D> extends Cloneable {
 
 
     /**
-     * Get the data key
+     * Get the data key. All records without data key ({@code null}) belong together like the records of any other data key, with
+     * one difference: a stored record with the same {@code validFrom} which ends later is not replaced by a new record (Case H), it then
+     * starts at the end of the new record.
      *
-     * @return the data key
+     * @return the data key, may be null
      */
     D getDataKey();
 

@@ -21,7 +21,7 @@ import java.time.temporal.ChronoUnit;
  * <p><b>Table requirements:</b> the {@code validFrom} column must be {@code NOT NULL}; the {@code validTill} column may be
  * {@code NULL} (open-ended, treated as ending at the maximum validTill). Text columns must compare case-sensitively,
  * like Java does. Use {@code TIMESTAMP WITH TIME ZONE} for the timestamp columns ({@code DATETIMEOFFSET} on SQL Server), or
- * {@code DATETIME(6)} with the server time zone UTC on MySQL and MariaDB. The database must generate the primary key.</p>
+ * {@code DATETIME(6)} on MySQL and MariaDB, where they contain UTC. The database must generate the primary key.</p>
  *
  * <p>The table and column names are put into the SQL as they are; only plain SQL names are accepted.
  * Each column can be used only once, and at least one field must be declared with {@link TemporalityColumn}. A record class which
@@ -79,16 +79,4 @@ public @interface TemporalityTable {
      * @return the precision, at most {@link ChronoUnit#DAYS}; a longer one is rejected with an {@link IllegalArgumentException}
      */
     ChronoUnit precision() default ChronoUnit.MICROS;
-
-
-    /**
-     * The optional lock table: one row per data key, with the data key column (same name as {@link #dataKey()}) as
-     * primary key. A write inserts the row of its data key if it is missing and locks it until the end of the
-     * transaction, so concurrent writes of the same data key wait for each other, also the first writes of a new data
-     * key. Without a lock table only the stored records of the data key are locked: concurrent writes can then overlap, if
-     * the data key is new or another write has just replaced all of its stored records.
-     *
-     * @return the lock table, empty for none
-     */
-    String lockTable() default "";
 }

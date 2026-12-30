@@ -41,7 +41,7 @@ public final class TemporalityTimeline {
      * @return the segments of the timeline ordered by validity; each segment is a clone of the winning record with the
      *         validity of the segment and the primary key of the record only if the segment has exactly the validity of
      *         the record (the record stays unchanged), otherwise without primary key (a new record)
-     * @throws IllegalArgumentException if records or priority is null
+     * @throws IllegalArgumentException if records or priority is null, or records contains null
      */
     public static <R extends ITemporalityRecord<R, ?, ?>> List<R> compute(List<R> records, Comparator<? super R> priority) {
         if (records == null) {
@@ -53,6 +53,9 @@ public final class TemporalityTimeline {
 
         List<R> visible = new ArrayList<>();
         for (R record : records) {
+            if (record == null) {
+                throw new IllegalArgumentException("records must not contain null");
+            }
             if (record.getValidFrom() != null && record.getValidTill() != null
                     && record.getValidFrom().isBefore(record.getValidTill())) {
                 visible.add(record);

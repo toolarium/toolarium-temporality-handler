@@ -1,5 +1,5 @@
 /*
- * TemporalityImplTest.java
+ * TemporalityTimelineTest.java
  *
  * Copyright by toolarium, all rights reserved.
  */
@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.github.toolarium.temporality.handler.MyRecord;
+import com.github.toolarium.temporality.handler.util.TemporalityOverlapCheck;
 import com.github.toolarium.temporality.handler.util.TemporalityPriority;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -21,12 +22,13 @@ import java.util.Map;
 import java.util.Random;
 import java.util.TreeSet;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 
 
 /**
  * Tests for {@link TemporalityTimeline}, {@link TemporalityOverlapCheck} and {@link TemporalityPriority}.
  */
-public class TemporalityImplTest {
+public class TemporalityTimelineTest {
 
     private static final Instant T0 = Instant.parse("2024-01-01T00:00:00Z");
     private static final Instant T1 = Instant.parse("2024-02-01T00:00:00Z");
@@ -35,6 +37,7 @@ public class TemporalityImplTest {
     private static final String KEY = "cfg";
     private static final String VAL_A = "a";
     private static final String VAL_B = "b";
+    private static final String RECORDS = "records";
 
 
     // ---------------------------------------------------------------------------
@@ -46,13 +49,85 @@ public class TemporalityImplTest {
      */
     @Test
     public void findOverlapsNullRecordsThrows() {
-        assertThrows(IllegalArgumentException.class, () -> TemporalityOverlapCheck.findOverlaps(null));
+        assertNullRejected(RECORDS, () -> TemporalityOverlapCheck.findOverlaps(null));
+    }
+
+
+    /**
+     * Assert that a null parameter is rejected.
+     *
+     * @param name the name of the parameter
+     * @param call the call with the null parameter
+     */
+    private static void assertNullRejected(String name, Executable call) {
+        assertEquals(name + " must not be null", assertThrows(IllegalArgumentException.class, call).getMessage());
+    }
+
+
+    /**
+     * An element which is null is ignored, records without data key belong together.
+     */
+    @Test
+    public void findOverlapsWithNull() {
+        final MyRecord a = new MyRecord(1L, null, VAL_A, T0, T2);
+        final MyRecord b = new MyRecord(2L, null, VAL_B, T1, T3);
+        assertEquals(1, TemporalityOverlapCheck.findOverlaps(Arrays.asList(null, a, null, b)).size());
+        assertTrue(TemporalityOverlapCheck.findOverlaps(Arrays.asList(a, new MyRecord(2L, KEY, VAL_B, T1, T3))).isEmpty());
     }
 
 
     // ---------------------------------------------------------------------------
     // TemporalityOverlapCheck: no overlap
     // ---------------------------------------------------------------------------
+
+    /**
+     * A record without validFrom has the lowest priority, a null record is rejected.
+     */
+    @Test
+    public void priorityOfIncompleteRecords() {
+        final MyRecord complete = new MyRecord(1L, KEY, VAL_A, T0, T1);
+        final MyRecord incomplete = new MyRecord(2L, KEY, VAL_A, null, T1);
+        for (Comparator<MyRecord> priority : List.of(TemporalityPriority.<MyRecord>latestStart(), TemporalityPriority.byGroup(MyRecord::getValue, Comparator.<String>naturalOrder()))) {
+            assertTrue(priority.compare(complete, incomplete) < 0);
+            assertThrows(IllegalArgumentException.class, () -> priority.compare(complete, null));
+        }
+        final List<MyRecord> withNull = Arrays.asList(complete, null);
+        assertThrows(IllegalArgumentException.class, () -> TemporalityPriority.groupsByCurrentStart(withNull, MyRecord::getValue, T0, Comparator.naturalOrder()));
+        assertThrows(IllegalArgumentException.class, () -> TemporalityTimeline.compute(withNull, TemporalityPriority.latestStart()));
+    }
+
+
+    /**
+     * The overlaps are the same, and in the same order, as if all pairs were compared.
+     */
+    @Test
+    public void findOverlapsLikeAllPairs() {
+        final Random random = new Random(42);
+        for (int round = 0; round < 200; round++) {
+            List<MyRecord> records = new ArrayList<>();
+            for (int i = 0; i < 12; i++) {
+                Instant validTill = T0.plusSeconds(random.nextInt(20));
+                if (random.nextInt(5) == 0) {
+                    validTill = null;
+                }
+                records.add(new MyRecord((long) i, KEY + random.nextInt(2), VAL_A, T0.plusSeconds(random.nextInt(20)), validTill));
+            }
+            List<String> expected = new ArrayList<>();
+            for (int i = 0; i < records.size(); i++) {
+                for (int j = i + 1; j < records.size(); j++) {
+                    if (TemporalityOverlapCheck.overlap(records.get(i), records.get(j))) {
+                        expected.add(i + "-" + j);
+                    }
+                }
+            }
+            List<String> actual = new ArrayList<>();
+            for (Map.Entry<MyRecord, MyRecord> pair : TemporalityOverlapCheck.findOverlaps(records)) {
+                actual.add(pair.getKey().getPrimaryKey() + "-" + pair.getValue().getPrimaryKey());
+            }
+            assertEquals(expected, actual);
+        }
+    }
+
 
     /**
      * Records with a gap between them do not overlap.
@@ -140,8 +215,7 @@ public class TemporalityImplTest {
      */
     @Test
     public void computeNullRecordsThrows() {
-        assertThrows(IllegalArgumentException.class,
-            () -> TemporalityTimeline.<MyRecord>compute(null, TemporalityPriority.latestStart()));
+        assertNullRejected(RECORDS, () -> TemporalityTimeline.<MyRecord>compute(null, TemporalityPriority.latestStart()));
     }
 
 
@@ -150,8 +224,7 @@ public class TemporalityImplTest {
      */
     @Test
     public void computeNullPriorityThrows() {
-        assertThrows(IllegalArgumentException.class,
-            () -> TemporalityTimeline.compute(new ArrayList<MyRecord>(), null));
+        assertNullRejected("priority", () -> TemporalityTimeline.compute(new ArrayList<MyRecord>(), null));
     }
 
 
@@ -242,8 +315,7 @@ public class TemporalityImplTest {
      */
     @Test
     public void groupsByCurrentStartNullRecordsThrows() {
-        assertThrows(IllegalArgumentException.class,
-            () -> TemporalityPriority.groupsByCurrentStart(null, MyRecord::getDataKey, T0, Comparator.naturalOrder()));
+        assertNullRejected(RECORDS, () -> TemporalityPriority.groupsByCurrentStart(null, MyRecord::getDataKey, T0, Comparator.naturalOrder()));
     }
 
 
@@ -252,8 +324,7 @@ public class TemporalityImplTest {
      */
     @Test
     public void groupsByCurrentStartNullGroupThrows() {
-        assertThrows(IllegalArgumentException.class,
-            () -> TemporalityPriority.<MyRecord, String>groupsByCurrentStart(new ArrayList<>(), null, T0, Comparator.naturalOrder()));
+        assertNullRejected("group", () -> TemporalityPriority.<MyRecord, String>groupsByCurrentStart(new ArrayList<>(), null, T0, Comparator.naturalOrder()));
     }
 
 
@@ -262,8 +333,7 @@ public class TemporalityImplTest {
      */
     @Test
     public void groupsByCurrentStartNullNowThrows() {
-        assertThrows(IllegalArgumentException.class,
-            () -> TemporalityPriority.<MyRecord, String>groupsByCurrentStart(new ArrayList<>(), MyRecord::getDataKey, null, Comparator.naturalOrder()));
+        assertNullRejected("now", () -> TemporalityPriority.<MyRecord, String>groupsByCurrentStart(new ArrayList<>(), MyRecord::getDataKey, null, Comparator.naturalOrder()));
     }
 
 
@@ -272,8 +342,7 @@ public class TemporalityImplTest {
      */
     @Test
     public void groupsByCurrentStartNullTieBreakerThrows() {
-        assertThrows(IllegalArgumentException.class,
-            () -> TemporalityPriority.<MyRecord, String>groupsByCurrentStart(new ArrayList<>(), MyRecord::getDataKey, T0, null));
+        assertNullRejected("tieBreaker", () -> TemporalityPriority.<MyRecord, String>groupsByCurrentStart(new ArrayList<>(), MyRecord::getDataKey, T0, null));
     }
 
 
@@ -299,8 +368,7 @@ public class TemporalityImplTest {
      */
     @Test
     public void byGroupNullGroupThrows() {
-        assertThrows(IllegalArgumentException.class,
-            () -> TemporalityPriority.<MyRecord, String>byGroup(null, Comparator.naturalOrder()));
+        assertNullRejected("group", () -> TemporalityPriority.<MyRecord, String>byGroup(null, Comparator.naturalOrder()));
     }
 
 
@@ -309,8 +377,7 @@ public class TemporalityImplTest {
      */
     @Test
     public void byGroupNullGroupOrderThrows() {
-        assertThrows(IllegalArgumentException.class,
-            () -> TemporalityPriority.<MyRecord, String>byGroup(MyRecord::getDataKey, null));
+        assertNullRejected("groupOrder", () -> TemporalityPriority.<MyRecord, String>byGroup(MyRecord::getDataKey, null));
     }
 
 

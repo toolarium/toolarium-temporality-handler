@@ -10,8 +10,6 @@ import com.github.toolarium.temporality.handler.jdbc.TemporalityColumn;
 import com.github.toolarium.temporality.handler.jdbc.TemporalityTable;
 import java.lang.reflect.Field;
 import java.time.Instant;
-import java.time.OffsetDateTime;
-import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -44,6 +42,7 @@ public final class TemporalityJdbcMapping {
     private final String tableName;
     private final List<Field> payloadFields;
     private final List<String> payloadColumns;
+    private final List<String> tableKey;
 
 
     /**
@@ -59,6 +58,9 @@ public final class TemporalityJdbcMapping {
         this.tableName = tableName;
         this.payloadFields = payloadFields;
         this.payloadColumns = payloadColumns;
+        List<String> key = new ArrayList<>(Arrays.asList(tableName, table.primaryKey(), table.dataKey(), table.validFrom(), table.validTill()));
+        key.addAll(payloadColumns);
+        this.tableKey = Collections.unmodifiableList(key);
     }
 
 
@@ -67,10 +69,13 @@ public final class TemporalityJdbcMapping {
      *
      * @param recordClass the record class
      * @return the mapping
-     * @throws IllegalArgumentException if the record class has no {@link TemporalityTable} annotation, or its annotations are
+     * @throws IllegalArgumentException if recordClass is null, has no {@link TemporalityTable} annotation, or its annotations are
      *         not valid, see {@link TemporalityTable}
      */
     public static TemporalityJdbcMapping of(Class<?> recordClass) {
+        if (recordClass == null) {
+            throw new IllegalArgumentException("recordClass must not be null");
+        }
         return MAPPINGS.get(recordClass);
     }
 
@@ -101,15 +106,13 @@ public final class TemporalityJdbcMapping {
 
 
     /**
-     * Get the lock table name.
+     * Get the names on which the column types of the table depend: the table, the primary key, the data key, the validity and the
+     * payload columns. As key of a cache it does not keep the record class loaded.
      *
-     * @return the lock table name, null if there is none
+     * @return the names
      */
-    public String getLockTableName() {
-        if (table.lockTable().isEmpty()) {
-            return null;
-        }
-        return table.lockTable();
+    List<String> getTableKey() {
+        return tableKey;
     }
 
 
@@ -180,8 +183,12 @@ public final class TemporalityJdbcMapping {
      * @param record the record
      * @return the values
      * @throws IllegalStateException if a payload field can not be read
+     * @throws IllegalArgumentException if record is null
      */
     public List<Object> getPayloadValues(Object record) {
+        if (record == null) {
+            throw new IllegalArgumentException("record must not be null");
+        }
         List<Object> result = new ArrayList<>();
         for (Field field : payloadFields) {
             try {
@@ -210,23 +217,16 @@ public final class TemporalityJdbcMapping {
      *
      * @param instant the instant
      * @return the instant, or the default maximum
+     * @throws IllegalArgumentException if instant is null
      */
     public static Instant limit(Instant instant) {
+        if (instant == null) {
+            throw new IllegalArgumentException("instant must not be null");
+        }
         if (instant.isBefore(YEAR_10000)) {
             return instant;
         }
         return ITemporalityHandler.DEFAULT_MAX_VALID_TILL;
-    }
-
-
-    /**
-     * Convert an instant into the JDBC value of a timestamp column.
-     *
-     * @param instant the instant
-     * @return the JDBC value, an {@link OffsetDateTime} in UTC
-     */
-    public Object toJdbcTimestamp(Instant instant) {
-        return OffsetDateTime.ofInstant(instant, ZoneOffset.UTC);
     }
 
 
@@ -277,9 +277,6 @@ public final class TemporalityJdbcMapping {
                 throw new IllegalArgumentException("The record class " + recordClass.getName() + " uses the column " + column + " more than once");
             }
         }
-        if (!table.lockTable().isEmpty()) {
-            checkName(table.lockTable());
-        }
         return new TemporalityJdbcMapping(table, checkName(table.value()), Collections.unmodifiableList(payloadFields), Collections.unmodifiableList(columns));
     }
 
@@ -293,7 +290,7 @@ public final class TemporalityJdbcMapping {
      * @return the name
      * @throws IllegalArgumentException if the name is not a valid SQL name
      */
-    private static String checkName(String name) {
+    public static String checkName(String name) {
         if (name == null || !IDENTIFIER.matcher(name).matches()) {
             throw new IllegalArgumentException("Invalid table or column name: " + name);
         }

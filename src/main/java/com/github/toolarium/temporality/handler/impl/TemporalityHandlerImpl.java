@@ -9,14 +9,12 @@ import com.github.toolarium.temporality.handler.IDAOService;
 import com.github.toolarium.temporality.handler.ITemporalityHandler;
 import com.github.toolarium.temporality.handler.ITemporalityRecord;
 import com.github.toolarium.temporality.handler.TemporalityActionType;
-import com.github.toolarium.temporality.handler.impl.jdbc.TemporalityJdbcMapping;
 import com.github.toolarium.temporality.handler.jdbc.AbstractJdbcDaoService;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Objects;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -72,16 +70,8 @@ public final class TemporalityHandlerImpl extends AbstractTemporalityHandler {
 
         // truncate to the precision of the storage and cap validTill first, then check the interval: a validFrom at or after
         // maxValidTill is always rejected
-        ChronoUnit precision = daoService.getTimestampPrecision();
-        if (precision == null) {
-            precision = ChronoUnit.NANOS;
-        }
-        Instant max = maxValidTill;
-        if (daoService instanceof AbstractJdbcDaoService) {
-            // like the JDBC handler: the databases can not store a later maximum
-            max = TemporalityJdbcMapping.limit(max);
-        }
-        final Instant localMax = max.truncatedTo(precision);
+        final ChronoUnit precision = getPrecision(daoService);
+        final Instant localMax = getStorableMaximum(daoService, maxValidTill);
         final Instant validFrom = record.getValidFrom().truncatedTo(precision);
         Instant validTill = record.getValidTill().truncatedTo(precision);
         if (validTill.isAfter(localMax)) {
@@ -105,9 +95,10 @@ public final class TemporalityHandlerImpl extends AbstractTemporalityHandler {
         int result = 0;
 
         List<R> resultList = new ArrayList<>(readTemporalityRecordList(daoService, effectiveRecord, effectiveRecord.getValidFrom()));
+        checkStoredRecords(daoService, effectiveRecord, resultList);
         for (int i = resultList.size() - 1; i >= 0; i--) {
             R entry = resultList.get(i);
-            if (!Objects.equals(entry.getDataKey(), effectiveRecord.getDataKey())) {
+            if (!isSameDataKey(daoService, entry, effectiveRecord)) {
                 // defensive: never touch records of another data key, even if the DAO search returns them
                 if (log.isDebugEnabled()) {
                     log.debug("Ignore entry of another data key: {}", toString(entry));
@@ -154,6 +145,29 @@ public final class TemporalityHandlerImpl extends AbstractTemporalityHandler {
 
         return result;
     }
+
+
+    /**
+     * Check the records returned by the DAO before the first change: without primary key a stored record can not be changed, writing it
+     * would insert another one, which overlaps.
+     *
+     * @param <R> the record type.
+     * @param daoService the dao service
+     * @param record the new record
+     * @param entries the stored records
+     * @throws IllegalStateException if a record is null or has no primary key
+     */
+    private <R extends ITemporalityRecord<R, ?, ?>> void checkStoredRecords(IDAOService<R> daoService, R record, List<R> entries) {
+        for (R entry : entries) {
+            if (entry == null) {
+                throw new IllegalStateException("The search of the DAO must not return null as record");
+            }
+            if (entry.getPrimaryKey() == null && isSameDataKey(daoService, entry, record)) {
+                throw new IllegalStateException("The search of the DAO must return each stored record with its primary key");
+            }
+        }
+    }
+
 
     /**
      * Get the record to save as a new row: without primary key. The primary key of a record is only used for the stored
@@ -243,7 +257,7 @@ public final class TemporalityHandlerImpl extends AbstractTemporalityHandler {
             if (identical == null && entry.equals(compareEntry)) {
                 identical = entry;
             }
-            if (record.getPrimaryKey() != null && record.getDataKey() != null && record.getPrimaryKey().equals(entry.getPrimaryKey())) {
+            if (record.getPrimaryKey() != null && record.getDataKey() != null && TemporalityKeys.isSame(record.getPrimaryKey(), entry.getPrimaryKey())) {
                 samePrimaryKey = entry;
             }
         }
@@ -275,6 +289,20 @@ public final class TemporalityHandlerImpl extends AbstractTemporalityHandler {
         }
         removeEntry(existingEntries, current);
         return new KeyValueHolder<Integer, Boolean>(result, Boolean.TRUE);
+    }
+
+
+    /**
+     * Tells whether a stored record has the data key of the new record. An {@link AbstractJdbcDaoService} returns only records of
+     * this data key, but the database can return it in another form, e.g. filled up to the length of the column.
+     *
+     * @param daoService the dao service
+     * @param entry the stored record
+     * @param record the new record
+     * @return true if it is the same data key
+     */
+    private boolean isSameDataKey(IDAOService<?> daoService, ITemporalityRecord<?, ?, ?> entry, ITemporalityRecord<?, ?, ?> record) {
+        return daoService instanceof AbstractJdbcDaoService || TemporalityKeys.isSame(entry.getDataKey(), record.getDataKey());
     }
 
 
@@ -362,9 +390,9 @@ public final class TemporalityHandlerImpl extends AbstractTemporalityHandler {
                     }
                     ignoreRecord = Boolean.TRUE;
                 } else if (isNotEmpty(existingEntry.getValidFrom()) && isNotEmpty(record.getValidFrom())
-                          && isNotEmpty(existingEntry.getDataKey()) && existingEntry.getDataKey().equals(record.getDataKey())
+                          && isNotEmpty(existingEntry.getDataKey()) && isSameDataKey(daoService, existingEntry, record)
                           && existingEntry.getValidFrom().equals(record.getValidFrom())
-                          && (record.getPrimaryKey() == null || Objects.equals(existingEntry.getPrimaryKey(), record.getPrimaryKey()))) {
+                          && (record.getPrimaryKey() == null || TemporalityKeys.isSame(existingEntry.getPrimaryKey(), record.getPrimaryKey()))) {
                     // Case H: terminate -> delete
                     R entry = record.clone();
                     entry.setPrimaryKey(existingEntry.getPrimaryKey());
@@ -408,7 +436,7 @@ public final class TemporalityHandlerImpl extends AbstractTemporalityHandler {
      * @param logComment the log comment
      * @return the number of written entries
      */
-    protected <R> int writeTemporalRecord(IDAOService<R> daoService, TemporalityActionType temporalityActionType, R record, Supplier<String> logComment) {
+    protected <R extends ITemporalityRecord<R, ?, ?>> int writeTemporalRecord(IDAOService<R> daoService, TemporalityActionType temporalityActionType, R record, Supplier<String> logComment) {
         try {
             if (log.isDebugEnabled() && logComment != null) {
                 log.debug(logComment.get());
@@ -418,7 +446,7 @@ public final class TemporalityHandlerImpl extends AbstractTemporalityHandler {
             return 1;
         } catch (RuntimeException e) {
             if (log.isDebugEnabled()) {
-                log.debug("Could not write: {}\n-> {}", record, e.getMessage(), e);
+                log.debug("Could not write: {}\n-> {}", toString(record), e.getMessage(), e);
             }
             throw e;
         }
@@ -434,7 +462,7 @@ public final class TemporalityHandlerImpl extends AbstractTemporalityHandler {
      * @param logComment the log comment
      * @return the number of written entries
      */
-    protected <T> int deleteTemporalRecord(IDAOService<T> daoService, T record, Supplier<String> logComment) {
+    protected <T extends ITemporalityRecord<T, ?, ?>> int deleteTemporalRecord(IDAOService<T> daoService, T record, Supplier<String> logComment) {
         try {
             if (log.isDebugEnabled() && logComment != null) {
                 log.debug(logComment.get());
@@ -444,7 +472,7 @@ public final class TemporalityHandlerImpl extends AbstractTemporalityHandler {
             return 1;
         } catch (RuntimeException e) {
             if (log.isDebugEnabled()) {
-                log.debug("Could not delete: {}\n-> {}", record, e.getMessage(), e);
+                log.debug("Could not delete: {}\n-> {}", toString(record), e.getMessage(), e);
             }
             throw e;
         }

@@ -19,8 +19,9 @@ import com.github.toolarium.temporality.handler.MyRecordDAO;
 import com.github.toolarium.temporality.handler.TemporalityActionType;
 import com.github.toolarium.temporality.handler.TemporalityHandlerFactory;
 import com.github.toolarium.temporality.handler.impl.TemporalityHandlerImpl;
-import com.github.toolarium.temporality.handler.impl.normalizer.TemporalityOverlapCheck;
 import com.github.toolarium.temporality.handler.jdbc.TemporalityDatabaseException;
+import com.github.toolarium.temporality.handler.jdbc.TemporalityLockTable;
+import com.github.toolarium.temporality.handler.util.TemporalityOverlapCheck;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
@@ -31,22 +32,26 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
 import java.time.Instant;
-import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.TimeZone;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 import javax.sql.XAConnection;
 import javax.sql.XADataSource;
 import javax.transaction.xa.XAResource;
@@ -54,6 +59,9 @@ import javax.transaction.xa.Xid;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 
 
 /**
@@ -74,7 +82,7 @@ public abstract class AbstractTemporalityJdbcParityTest {
     private static final String[] KEYS = {"k1", "k2", "k3"};
     private static final String REFERENCE_TABLE = "reference_record";
     private static final String JDBC_TABLE = "my_record";
-    private static final String LOCK_TABLE = "my_record_key";
+    private static final String LOCK_TABLE = TemporalityLockTable.DEFAULT_TABLE_NAME;
     private static final String REFERENCE_LOB_TABLE = "reference_lob_record";
     private static final String LOB_TABLE = "lob_record";
     private static final String FLOAT_TABLE = "float_record";
@@ -152,16 +160,8 @@ public abstract class AbstractTemporalityJdbcParityTest {
                 statement.execute("CREATE INDEX " + tableName + "_idx ON " + tableName + " (data_key, valid_till)");
             }
         }
-        try (Statement statement = connection.createStatement()) {
-            for (String sql : getDropTableStatements(LOCK_TABLE)) {
-                try {
-                    statement.execute(sql);
-                } catch (SQLException e) {
-                    // the table does not exist yet
-                }
-            }
-            statement.execute("CREATE TABLE " + LOCK_TABLE + " (data_key " + getColumnType(ColumnType.TEXT) + " NOT NULL PRIMARY KEY)");
-        }
+        // the handler creates it
+        dropTable(LOCK_TABLE);
         connection.setAutoCommit(false);
         TestDataSource dataSource = TestDataSource.shared(connection);
         referenceDao = new MyRecordJdbcDAO(dataSource, REFERENCE_TABLE);
@@ -366,7 +366,7 @@ public abstract class AbstractTemporalityJdbcParityTest {
             assertTrue(e.isRepeatable(), e.getMessage());
             // the query timeout, not the lock timeout of the database (H2 test connection: 10 seconds)
             Duration duration = Duration.ofNanos(System.nanoTime() - start);
-            assertTrue(!isQueryTimeoutOnLockWait() || duration.compareTo(Duration.ofSeconds(8)) < 0, "the write fails after the query timeout, not after " + duration);
+            assertEquals(isQueryTimeoutOnLockWait(), duration.compareTo(Duration.ofSeconds(8)) < 0, "the write fails after the query timeout (H2: after the lock timeout), not after " + duration);
         } finally {
             first.rollback();
             first.close();
@@ -448,6 +448,33 @@ public abstract class AbstractTemporalityJdbcParityTest {
 
 
     /**
+     * A record of zero length at the end of the new record and a reversed one are deleted, although they start at or after its end.
+     *
+     * @throws SQLException in case of an error
+     */
+    @Test
+    public void zeroLengthRecordAtEnd() throws SQLException {
+        for (MyRecordJdbcDAO dao : new MyRecordJdbcDAO[] {referenceDao, jdbcDao}) {
+            insertRow(dao, KEY, VALUE_A, T3, T3);
+            insertRow(dao, KEY, VALUE_B, T5, T2);
+            insertRow(dao, KEY, VALUE_C, T4, T6);
+        }
+        assertEquals("result 3", assertWrite(record(VALUE_A, T1, T3)));
+    }
+
+
+    /**
+     * An unchanged record with an empty text as payload is not written again, also on Oracle, which stores it as null.
+     */
+    @Test
+    public void emptyPayload() {
+        assertEquals(1, jdbcHandler.writeTemporalityRecord(record("", T1, T3), jdbcDao));
+        assertEquals(0, jdbcHandler.writeTemporalityRecord(record("", T1, T3), jdbcDao));
+        assertEquals(1, jdbcDao.search(record(null, T1, T3), Instant.MIN).size(), "a very early limit means all records");
+    }
+
+
+    /**
      * Invalid records throw the same exceptions.
      *
      * @throws SQLException in case of an error
@@ -458,9 +485,11 @@ public abstract class AbstractTemporalityJdbcParityTest {
         assertWrite(record(VALUE_A, T1, null));
         assertWrite(record(VALUE_A, T2, T2));
         assertWrite(record(VALUE_A, T3, T2));
+        assertTrue(assertWrite(record(VALUE_A, Instant.MIN, T2)).contains("before the year 1"));
+        assertEquals("temporalityActionType must not be null", assertThrows(IllegalArgumentException.class, () -> jdbcDao.write(null, record(VALUE_A, T1, T2))).getMessage());
         assertWrite(record(VALUE_A, Instant.parse("9999-12-31T13:00:00Z"), Instant.parse("9999-12-31T14:00:00Z")));
-        assertThrows(IllegalArgumentException.class, () -> jdbcHandler.writeTemporalityRecord(null, jdbcDao));
-        assertThrows(IllegalArgumentException.class, () -> jdbcHandler.writeTemporalityRecord(record(VALUE_A, T1, T2), null));
+        assertEquals("record must not be null", assertThrows(IllegalArgumentException.class, () -> jdbcHandler.writeTemporalityRecord(null, jdbcDao)).getMessage());
+        assertEquals("daoService must not be null", assertThrows(IllegalArgumentException.class, () -> jdbcHandler.writeTemporalityRecord(record(VALUE_A, T1, T2), null)).getMessage());
     }
 
 
@@ -566,6 +595,8 @@ public abstract class AbstractTemporalityJdbcParityTest {
     public void ownTransaction() throws SQLException {
         TestDataSource dataSource = TestDataSource.newConnections(this::createConnection);
         TemporalityJdbcHandler handler = new TemporalityJdbcHandler(dataSource, referenceHandler::getMaxValidTill);
+        // the connection which checked the lock table
+        dataSource.getConnections().clear();
         assertEquals(1, handler.writeTemporalityRecord(record(VALUE_A, T1, T3), jdbcDao));
         assertEquals(1, dataSource.getConnections().size());
         assertTrue(dataSource.getConnections().get(0).isClosed());
@@ -599,7 +630,7 @@ public abstract class AbstractTemporalityJdbcParityTest {
 
 
     /**
-     * An own transaction with a lock table runs with READ COMMITTED, and restores the auto-commit mode and the isolation
+     * An own transaction runs with READ COMMITTED, and restores the auto-commit mode and the isolation
      * level of the connection, also after an error (e.g. for a connection pool).
      *
      * @throws SQLException in case of an error
@@ -695,11 +726,37 @@ public abstract class AbstractTemporalityJdbcParityTest {
         assertEquals(Collections.nCopies(statements.size(), 2), timeouts, "statements: " + statements);
         assertEquals(Integer.MAX_VALUE / 1000, SqlStatement.toTimeoutSeconds(Duration.ofSeconds(Long.MAX_VALUE, 1)));
 
+        // the factory uses 30 seconds by default, another timeout or none
+        final TemporalityHandlerFactory factory = TemporalityHandlerFactory.getInstance();
+        assertFactoryTimeout(30, factory.getTemporalityJdbcHandler(dataSource), VALUE_A, statements, timeouts);
+        assertFactoryTimeout(5, factory.getTemporalityJdbcHandler(dataSource, Duration.ofSeconds(5)), VALUE_B, statements, timeouts);
+        assertFactoryTimeout(0, factory.getTemporalityJdbcHandler(dataSource, null), VALUE_A, statements, timeouts);
+
         TestDataSource shared = TestDataSource.shared(connection);
-        TemporalityHandlerFactory factory = TemporalityHandlerFactory.getInstance();
-        assertNotNull(factory.getTemporalityJdbcHandler(shared, Duration.ofSeconds(5)));
         assertThrows(IllegalArgumentException.class, () -> factory.getTemporalityJdbcHandler(shared, Duration.ZERO));
         assertThrows(IllegalArgumentException.class, () -> factory.getTemporalityJdbcHandler(shared, Duration.ofSeconds(-1)));
+    }
+
+
+    /**
+     * Assert the query timeout of a handler: it is set on every statement of a write.
+     *
+     * @param seconds the expected timeout, 0 if none is set
+     * @param handler the handler
+     * @param value the value to write, not the stored one
+     * @param statements the recorded statements
+     * @param timeouts the recorded timeouts
+     */
+    private void assertFactoryTimeout(int seconds, ITemporalityHandler handler, String value, List<String> statements, List<Integer> timeouts) {
+        statements.clear();
+        timeouts.clear();
+        assertEquals(1, handler.writeTemporalityRecord(record(value, T1, T3), jdbcDao));
+        assertFalse(statements.isEmpty());
+        int expected = statements.size();
+        if (seconds == 0) {
+            expected = 0;
+        }
+        assertEquals(Collections.nCopies(expected, seconds), timeouts, "statements: " + statements);
     }
 
 
@@ -731,7 +788,7 @@ public abstract class AbstractTemporalityJdbcParityTest {
     /**
      * Two concurrent first writes of a new data key: the second waits for the lock row of the first one, so it sees the
      * committed record of the first one and ends it, like the in-memory handler does when the writes run one after the
-     * other. Without the lock table both would insert, and the records would overlap.
+     * other. Without the lock both would insert, and the records would overlap.
      *
      * @throws Exception in case of an error
      */
@@ -741,12 +798,12 @@ public abstract class AbstractTemporalityJdbcParityTest {
         first.setAutoCommit(false);
         try {
             TemporalityJdbcHandler firstHandler = new TemporalityJdbcHandler(TestDataSource.shared(first), referenceHandler::getMaxValidTill);
-            TemporalityJdbcHandler secondHandler = new TemporalityJdbcHandler(TestDataSource.newConnections(this::createConnection), referenceHandler::getMaxValidTill);
+            final CountDownLatch locking = new CountDownLatch(1);
+            TemporalityJdbcHandler secondHandler = new TemporalityJdbcHandler(TestDataSource.newConnections(() -> signalLock(createConnection(), locking)), referenceHandler::getMaxValidTill);
             assertEquals(1, firstHandler.writeTemporalityRecord(record(VALUE_A, T1, T3), jdbcDao));
 
             CompletableFuture<Integer> second = CompletableFuture.supplyAsync(() -> secondHandler.writeTemporalityRecord(record(VALUE_B, T2, T4), jdbcDao));
-            Thread.sleep(500);
-            assertFalse(second.isDone(), "the second write waits for the lock of the first one");
+            assertWaiting(locking, Arrays.asList(second));
             first.commit();
             assertEquals(2, second.get(30, TimeUnit.SECONDS));
         } finally {
@@ -817,7 +874,15 @@ public abstract class AbstractTemporalityJdbcParityTest {
         connection.commit();
 
         assertEquals(0, writeParallel((thread, round) -> record("value" + thread + "-" + round, GRID[thread], GRID[thread + 1 + round % 4])), "repeated writes");
-        assertTrue(TemporalityOverlapCheck.findOverlaps(jdbcDao.search(record(null, T0, T7))).isEmpty());
+        // all writes lie within the first record, so there is neither an overlap nor a gap
+        List<MyRecord> records = new ArrayList<>(jdbcDao.search(record(null, T0, T7)));
+        records.sort(Comparator.comparing(MyRecord::getValidFrom));
+        Instant end = T0;
+        for (MyRecord stored : records) {
+            assertEquals(end, stored.getValidFrom(), "records: " + records);
+            end = stored.getValidTill();
+        }
+        assertEquals(T7, end);
     }
 
 
@@ -837,7 +902,8 @@ public abstract class AbstractTemporalityJdbcParityTest {
         ExecutorService executor = Executors.newFixedThreadPool(PARALLEL_WRITERS);
         try {
             TemporalityJdbcHandler firstHandler = new TemporalityJdbcHandler(TestDataSource.shared(first), referenceHandler::getMaxValidTill);
-            TemporalityJdbcHandler handler = new TemporalityJdbcHandler(TestDataSource.newConnections(this::createConnection), referenceHandler::getMaxValidTill);
+            final CountDownLatch locking = new CountDownLatch(PARALLEL_WRITERS);
+            TemporalityJdbcHandler handler = new TemporalityJdbcHandler(TestDataSource.newConnections(() -> signalLock(createConnection(), locking)), referenceHandler::getMaxValidTill);
             assertEquals(3, firstHandler.writeTemporalityRecord(record(VALUE_B, T1, T2), jdbcDao));
 
             List<Future<Integer>> writers = new ArrayList<>();
@@ -845,10 +911,7 @@ public abstract class AbstractTemporalityJdbcParityTest {
                 final MyRecord record = record("waiting" + i, GRID[2 + i], GRID[3 + i]);
                 writers.add(executor.submit(() -> handler.writeTemporalityRecord(record, jdbcDao)));
             }
-            Thread.sleep(2000);
-            for (Future<Integer> writer : writers) {
-                assertFalse(writer.isDone(), "the write waits for the lock");
-            }
+            assertWaiting(locking, writers);
             first.commit();
             for (Future<Integer> writer : writers) {
                 assertTrue(writer.get(60, TimeUnit.SECONDS) > 0);
@@ -858,7 +921,12 @@ public abstract class AbstractTemporalityJdbcParityTest {
             first.close();
         }
         connection.commit();
-        assertTrue(TemporalityOverlapCheck.findOverlaps(jdbcDao.search(record(null, T0, T7))).isEmpty());
+        List<String> expected = new ArrayList<>(Arrays.asList(row(VALUE_A, T0, T1), row(VALUE_B, T1, T2), row(VALUE_A, T6, T7)));
+        for (int i = 0; i < PARALLEL_WRITERS; i++) {
+            expected.add(row("waiting" + i, GRID[2 + i], GRID[3 + i]));
+        }
+        Collections.sort(expected);
+        assertEquals(expected, readAll(JDBC_TABLE, false));
     }
 
 
@@ -944,11 +1012,11 @@ public abstract class AbstractTemporalityJdbcParityTest {
             second.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
             second.setAutoCommit(false);
             TemporalityJdbcHandler firstHandler = new TemporalityJdbcHandler(TestDataSource.shared(first), referenceHandler::getMaxValidTill);
-            TemporalityJdbcHandler secondHandler = new TemporalityJdbcHandler(TestDataSource.shared(withoutSavepoints(second)), referenceHandler::getMaxValidTill);
+            final CountDownLatch locking = new CountDownLatch(1);
+            TemporalityJdbcHandler secondHandler = new TemporalityJdbcHandler(TestDataSource.shared(signalLock(withoutSavepoints(second), locking)), referenceHandler::getMaxValidTill);
             assertEquals(1, firstHandler.writeTemporalityRecord(record(VALUE_A, T1, T3), jdbcDao));
             CompletableFuture<Integer> write = CompletableFuture.supplyAsync(() -> secondHandler.writeTemporalityRecord(record(VALUE_B, T2, T4), jdbcDao));
-            Thread.sleep(500);
-            assertFalse(write.isDone(), "the second write waits for the first one");
+            assertWaiting(locking, Arrays.asList(write));
             first.commit();
             assertEquals(2, write.get(30, TimeUnit.SECONDS));
             second.commit();
@@ -977,13 +1045,10 @@ public abstract class AbstractTemporalityJdbcParityTest {
             final XAResource resource = xaConnection.getXAResource();
             final Xid xid = new TestXid();
             resource.start(xid, XAResource.TMNOFLAGS);
-            TemporalityJdbcHandler handler = new TemporalityJdbcHandler(TestDataSource.shared(distributed), referenceHandler::getMaxValidTill);
+            final CountDownLatch locking = new CountDownLatch(1);
+            TemporalityJdbcHandler handler = new TemporalityJdbcHandler(TestDataSource.shared(signalLock(distributed, locking)), referenceHandler::getMaxValidTill);
             CompletableFuture<Integer> second = CompletableFuture.supplyAsync(() -> handler.writeTemporalityRecord(record(VALUE_B, T2, T4), jdbcDao));
-            Thread.sleep(500);
-            if (second.isDone()) {
-                // shows the error, if there is one
-                fail("the distributed write must wait for the first one, but returned " + second.get());
-            }
+            assertWaiting(locking, Arrays.asList(second));
             first.commit();
             assertEquals(2, second.get(30, TimeUnit.SECONDS));
             assertEquals(1, handler.writeTemporalityRecord(new MyRecord("other", VALUE_C, T1, T3), jdbcDao));
@@ -1077,7 +1142,7 @@ public abstract class AbstractTemporalityJdbcParityTest {
 
 
     /**
-     * With a lock table, an open write of a new data key does not block the writes of the neighbouring data keys, neither
+     * An open write of a new data key does not block the writes of the neighbouring data keys, neither
      * existing nor new ones. The table is filled, so the database uses the index like it does with real data.
      *
      * @throws Exception in case of an error
@@ -1114,15 +1179,165 @@ public abstract class AbstractTemporalityJdbcParityTest {
 
 
     /**
-     * Concurrent first writes of different new data keys without a lock table: a deadlock (gap locks of MySQL and MariaDB)
-     * is repeated, so all of them succeed.
+     * Concurrent first writes with the data key null do not overlap, the first one is locked as well.
      *
      * @throws Exception in case of an error
      */
     @Test
-    public void concurrentFirstWritesWithoutLockTable() throws Exception {
-        writeParallel((thread, round) -> new MyUnlockedRecord("new" + (100 + round) + "-" + thread, VALUE_A, T1, T3));
-        assertEquals(PARALLEL_WRITERS * PARALLEL_ROUNDS, readAll(JDBC_TABLE, false).size());
+    public void concurrentFirstWritesOfNullDataKey() throws Exception {
+        try (Connection first = createConnection()) {
+            first.setAutoCommit(false);
+            TemporalityJdbcHandler firstHandler = new TemporalityJdbcHandler(TestDataSource.shared(first), referenceHandler::getMaxValidTill);
+            final CountDownLatch locking = new CountDownLatch(1);
+            TemporalityJdbcHandler secondHandler = new TemporalityJdbcHandler(TestDataSource.newConnections(() -> signalLock(createConnection(), locking)), referenceHandler::getMaxValidTill);
+            assertEquals(1, firstHandler.writeTemporalityRecord(new MyRecord(null, VALUE_A, T1, T3), jdbcDao));
+            CompletableFuture<Integer> second = CompletableFuture.supplyAsync(() -> secondHandler.writeTemporalityRecord(new MyRecord(null, VALUE_B, T2, T4), jdbcDao));
+            assertWaiting(locking, Arrays.asList(second));
+            first.commit();
+            assertEquals(2, second.get(30, TimeUnit.SECONDS));
+        }
+        // a new transaction, so it sees the committed rows (e.g. on MySQL)
+        connection.commit();
+        final String noKey = null + SEPARATOR;
+        assertEquals(Arrays.asList(noKey + VALUE_A + SEPARATOR + T1 + SEPARATOR + T2, noKey + VALUE_B + SEPARATOR + T2 + SEPARATOR + T4), readAll(JDBC_TABLE, false));
+    }
+
+
+    /**
+     * The name of the lock table can be set. It must exist if it must not be created; the error then contains the statement which
+     * creates it, and the handler works with a table created by this statement.
+     *
+     * @throws SQLException in case of an error
+     */
+    @Test
+    public void lockTableSettings() throws SQLException {
+        final String ownTable = "my_own_lock";
+        dropTable(ownTable);
+        final TestDataSource dataSource = TestDataSource.newConnections(this::createConnection);
+        final TemporalityHandlerFactory factory = TemporalityHandlerFactory.getInstance();
+        final TemporalityLockTable noDdl = new TemporalityLockTable().setTableName(ownTable).setAllowDdl(false);
+        TemporalityDatabaseException e = assertThrows(TemporalityDatabaseException.class, () -> factory.getTemporalityJdbcHandler(dataSource, null, noDdl));
+        assertFalse(e.isRepeatable(), e.getMessage());
+        final String createTable = e.getMessage().substring(e.getMessage().indexOf("CREATE TABLE " + ownTable));
+
+        connection.setAutoCommit(true);
+        try (Statement statement = connection.createStatement()) {
+            statement.execute(createTable);
+        }
+        assertEquals(1, factory.getTemporalityJdbcHandler(dataSource, null, noDdl).writeTemporalityRecord(record(VALUE_A, T1, T3), jdbcDao));
+        assertEquals(1, countRows(ownTable));
+        assertEquals(0, countRows(LOCK_TABLE));
+
+        // the handler creates it itself
+        dropTable(ownTable);
+        ITemporalityHandler handler = factory.getTemporalityJdbcHandler(dataSource, null, new TemporalityLockTable().setTableName(ownTable));
+        assertEquals(2, handler.writeTemporalityRecord(record(VALUE_B, T2, T4), jdbcDao));
+        assertEquals(1, countRows(ownTable));
+        dropTable(ownTable);
+        connection.setAutoCommit(false);
+    }
+
+
+    /**
+     * The name of the lock table can contain the schema.
+     *
+     * @throws SQLException in case of an error
+     */
+    @Test
+    public void lockTableWithSchema() throws SQLException {
+        String schema = connection.getSchema();
+        if (schema == null) {
+            // MySQL and MariaDB
+            schema = connection.getCatalog();
+        }
+        final String tableName = schema + ".my_schema_lock";
+        connection.setAutoCommit(true);
+        dropTable(tableName);
+        final TestDataSource dataSource = TestDataSource.newConnections(this::createConnection);
+        final TemporalityLockTable lockTable = new TemporalityLockTable().setTableName(tableName);
+        for (int i = 0; i < 2; i++) {
+            // the second handler finds the table of the first one
+            ITemporalityHandler handler = TemporalityHandlerFactory.getInstance().getTemporalityJdbcHandler(dataSource, null, lockTable);
+            assertEquals(1, handler.writeTemporalityRecord(new MyRecord(KEY + i, VALUE_A, T1, T3), jdbcDao));
+        }
+        assertEquals(2, countRows(tableName));
+        dropTable(tableName);
+        connection.setAutoCommit(false);
+    }
+
+
+    /**
+     * An empty text as data key: Oracle stores it as null, so it is rejected there; the other databases handle it like any other.
+     *
+     * @throws SQLException in case of an error
+     */
+    @Test
+    public void emptyDataKey() throws SQLException {
+        final MyRecord first = new MyRecord("", VALUE_A, T1, T3);
+        if (TemporalityJdbcDialect.ORACLE.equals(TemporalityJdbcDialect.detect(connection))) {
+            assertThrows(IllegalArgumentException.class, () -> jdbcHandler.writeTemporalityRecord(first, jdbcDao));
+            assertTrue(readAll(JDBC_TABLE, false).isEmpty());
+            return;
+        }
+        assertWrite(first);
+        assertWrite(new MyRecord("", VALUE_B, T2, T4));
+    }
+
+
+    /**
+     * Several instances started at the same time create the lock table together: each of them has found that it is missing before the first
+     * one creates it.
+     *
+     * @throws Exception in case of an error
+     */
+    @Test
+    public void simultaneousLockTableCreation() throws Exception {
+        final CyclicBarrier creating = new CyclicBarrier(PARALLEL_WRITERS);
+        final TestDataSource dataSource = TestDataSource.newConnections(() -> waitBeforeCreateTable(createConnection(), creating));
+        ExecutorService executor = Executors.newFixedThreadPool(PARALLEL_WRITERS);
+        connection.setAutoCommit(true);
+        try {
+            for (int i = 0; i < 5; i++) {
+                dropTable(LOCK_TABLE);
+                CyclicBarrier start = new CyclicBarrier(PARALLEL_WRITERS);
+                List<Future<TemporalityJdbcHandler>> handlers = new ArrayList<>();
+                for (int j = 0; j < PARALLEL_WRITERS; j++) {
+                    handlers.add(executor.submit(() -> {
+                        start.await(30, TimeUnit.SECONDS);
+                        return new TemporalityJdbcHandler(dataSource, referenceHandler::getMaxValidTill);
+                    }));
+                }
+                for (Future<TemporalityJdbcHandler> handler : handlers) {
+                    assertNotNull(handler.get(60, TimeUnit.SECONDS));
+                }
+            }
+        } finally {
+            executor.shutdownNow();
+            connection.setAutoCommit(false);
+        }
+        assertEquals(0, countRows(LOCK_TABLE));
+    }
+
+
+    /**
+     * The lock table is checked in another thread, so a transaction which is bound to the thread of the caller is not used.
+     */
+    @Test
+    public void lockTableNotInTransactionOfCaller() {
+        List<Thread> threads = Collections.synchronizedList(new ArrayList<>());
+        TestDataSource dataSource = TestDataSource.newConnections(() -> {
+            threads.add(Thread.currentThread());
+            return createConnection();
+        });
+        assertNotNull(new TemporalityJdbcHandler(dataSource, referenceHandler::getMaxValidTill));
+        assertEquals(1, threads.size());
+        assertFalse(threads.contains(Thread.currentThread()));
+
+        // a lost connection is repeatable
+        TestDataSource lost = TestDataSource.newConnections(() -> {
+            throw new SQLException("no connection", "08001");
+        });
+        assertTrue(assertThrows(TemporalityDatabaseException.class, () -> new TemporalityJdbcHandler(lost, referenceHandler::getMaxValidTill)).isRepeatable());
     }
 
 
@@ -1245,35 +1460,65 @@ public abstract class AbstractTemporalityJdbcParityTest {
                 outdated.commit();
             }
             connection.commit();
-            assertTrue(TemporalityOverlapCheck.findOverlaps(jdbcDao.search(new MyRecord(dataKey, null, T0, T5))).isEmpty(), "records of " + dataKey);
+            // both ways are correct, but the result must be the same
+            List<String> expected = new ArrayList<>(Arrays.asList(row(VALUE_B, T2, T3), row(VALUE_C, T3, T5)));
+            if (KEY.equals(dataKey)) {
+                expected.add(0, row(VALUE_A, T0, T1));
+            }
+            assertEquals(expected, rowsOf(JDBC_TABLE, dataKey).stream().map(r -> KEY + SEPARATOR + r).collect(Collectors.toList()), "records of " + dataKey);
         }
     }
 
 
     /**
-     * A lock table which does not accept a row with only the data key: the write fails with the error of the database, which
-     * is not repeatable.
+     * A lock table which does not accept a row with only the key: the write fails with the error of the database, which is not
+     * repeatable.
      *
      * @throws SQLException in case of an error
      */
     @Test
     public void unusableLockTable() throws SQLException {
         connection.setAutoCommit(true);
+        dropTable(LOCK_TABLE);
         try (Statement statement = connection.createStatement()) {
-            for (String sql : getDropTableStatements(LOCK_TABLE)) {
-                try {
-                    statement.execute(sql);
-                } catch (SQLException e) {
-                    // the lock table has no sequence
-                }
-            }
-            statement.execute("CREATE TABLE " + LOCK_TABLE + " (data_key " + getColumnType(ColumnType.TEXT) + " NOT NULL PRIMARY KEY, extra " + getColumnType(ColumnType.TEXT) + " NOT NULL)");
+            statement.execute("CREATE TABLE " + LOCK_TABLE + " (lock_key " + getColumnType(ColumnType.TEXT) + " NOT NULL PRIMARY KEY, extra " + getColumnType(ColumnType.TEXT) + " NOT NULL)");
         }
         connection.setAutoCommit(false);
         TemporalityDatabaseException e = assertThrows(TemporalityDatabaseException.class, () -> jdbcHandler.writeTemporalityRecord(record(VALUE_A, T1, T3), jdbcDao));
         assertTrue(e.getCause() instanceof SQLException);
         assertFalse(e.isRepeatable(), e.getMessage());
         assertTrue(readAll(JDBC_TABLE, false).isEmpty());
+    }
+
+
+    /**
+     * Drop a table if it exists; the connection must be in auto-commit mode.
+     *
+     * @param tableName the table
+     * @throws SQLException in case of an error of the connection
+     */
+    private void dropTable(String tableName) throws SQLException {
+        try (Statement statement = connection.createStatement()) {
+            statement.execute("DROP TABLE " + tableName);
+        } catch (SQLException e) {
+            // the table does not exist yet
+            assertFalse(connection.isClosed());
+        }
+    }
+
+
+    /**
+     * Count the rows of a table.
+     *
+     * @param tableName the table
+     * @return the number of rows
+     * @throws SQLException in case of an error
+     */
+    private int countRows(String tableName) throws SQLException {
+        try (Statement statement = connection.createStatement(); ResultSet resultSet = statement.executeQuery("SELECT COUNT(*) FROM " + tableName)) {
+            assertTrue(resultSet.next());
+            return resultSet.getInt(1);
+        }
     }
 
 
@@ -1291,7 +1536,8 @@ public abstract class AbstractTemporalityJdbcParityTest {
 
 
     /**
-     * If the connection can not be closed after the commit, the error says that the record is written.
+     * If the connection can not be closed after the commit, the error of the handler and of the DAO says that the record is written
+     * or deleted.
      *
      * @throws SQLException in case of an error
      */
@@ -1315,6 +1561,18 @@ public abstract class AbstractTemporalityJdbcParityTest {
         TemporalityDatabaseException e = assertThrows(TemporalityDatabaseException.class, () -> handler.writeTemporalityRecord(record(VALUE_A, T1, T3), jdbcDao));
         assertTrue(e.getMessage().contains("is written"), e.getMessage());
         assertFalse(e.isRepeatable());
+        assertEquals(1, readAll(JDBC_TABLE, false).size());
+
+        MyRecordJdbcDAO dao = new MyRecordJdbcDAO(dataSource, null);
+        final MyRecord stored = jdbcDao.search(record(null, T1, T3)).get(0);
+        connection.commit();
+        e = assertThrows(TemporalityDatabaseException.class, () -> dao.write(TemporalityActionType.CREATE, record(VALUE_B, T3, T4)));
+        assertTrue(e.getMessage().contains("is written"), e.getMessage());
+        assertFalse(e.isRepeatable());
+        e = assertThrows(TemporalityDatabaseException.class, () -> dao.write(TemporalityActionType.TERMINATE, stored));
+        assertTrue(e.getMessage().contains("is written"), e.getMessage());
+        e = assertThrows(TemporalityDatabaseException.class, () -> dao.delete(stored));
+        assertTrue(e.getMessage().contains("is deleted"), e.getMessage());
         assertEquals(1, readAll(JDBC_TABLE, false).size());
     }
 
@@ -1382,6 +1640,50 @@ public abstract class AbstractTemporalityJdbcParityTest {
         MyRecord record = new MyFloatRecord(KEY, "1", T1, T3);
         IllegalStateException e = assertThrows(IllegalStateException.class, () -> jdbcHandler.writeTemporalityRecord(record, new MyRecordDAO()));
         assertTrue(e.getMessage().contains("can not compare exactly"), e.getMessage());
+    }
+
+
+    /**
+     * A validity column which does not store an exact point in time is rejected by the handler and the DAO, and nothing is stored.
+     *
+     * @throws SQLException in case of an error
+     */
+    @Test
+    public void rejectedValidityColumnType() throws SQLException {
+        final String tableName = "wrong_type_record";
+        String validType = " TIMESTAMP\\(6\\) WITH TIME ZONE";
+        String wrongType = " TIMESTAMP(6)";
+        if (TemporalityJdbcDialect.MYSQL.equals(TemporalityJdbcDialect.detect(connection))) {
+            validType = " DATETIME\\(6\\)";
+        } else if (TemporalityJdbcDialect.SQL_SERVER.equals(TemporalityJdbcDialect.detect(connection))) {
+            validType = " DATETIMEOFFSET\\(6\\)";
+            wrongType = " DATETIME2(6)";
+        }
+        connection.setAutoCommit(true);
+        for (String column : new String[] {"valid_from", "valid_till"}) {
+            try (Statement statement = connection.createStatement()) {
+                for (String sql : getCreateTableStatements(tableName, "payload " + getColumnType(ColumnType.TEXT))) {
+                    statement.execute(sql.replaceFirst(column + validType, column + wrongType));
+                }
+                try {
+                    MyRecordJdbcDAO dao = new MyRecordJdbcDAO(TestDataSource.shared(connection), tableName);
+                    MyRecord record = new MyRecord(KEY, VALUE_A, T1, T3);
+                    for (Executable call : List.<Executable>of(() -> jdbcHandler.writeTemporalityRecord(record, dao), () -> dao.write(TemporalityActionType.CREATE, record), () -> dao.search(record))) {
+                        IllegalStateException e = assertThrows(IllegalStateException.class, call);
+                        assertTrue(e.getMessage().startsWith("The validity column " + column + " of the table " + tableName + " has the type "), e.getMessage());
+                    }
+                    try (ResultSet resultSet = statement.executeQuery("SELECT COUNT(*) FROM " + tableName)) {
+                        assertTrue(resultSet.next());
+                        assertEquals(0, resultSet.getInt(1));
+                    }
+                } finally {
+                    for (String sql : getDropTableStatements(tableName)) {
+                        statement.execute(sql);
+                    }
+                }
+            }
+        }
+        connection.setAutoCommit(false);
     }
 
 
@@ -1524,6 +1826,466 @@ public abstract class AbstractTemporalityJdbcParityTest {
 
 
     /**
+     * The stored validity does not depend on the time zone of the application: two starts with the same local time, before and
+     * after the end of daylight saving time, are different. On MySQL and MariaDB the columns contain UTC. No other test runs at the same
+     * time, because the time zone is a setting of the whole JVM.
+     *
+     * @throws SQLException in case of an error
+     */
+    @Test
+    @ResourceLock(Resources.GLOBAL)
+    public void daylightSavingTime() throws SQLException {
+        final Instant first = Instant.parse("2025-10-26T00:30:00Z");
+        final Instant second = Instant.parse("2025-10-26T01:30:00Z");
+        final Instant max = ITemporalityHandler.DEFAULT_MAX_VALID_TILL;
+        final TimeZone timeZone = TimeZone.getDefault();
+        TimeZone.setDefault(TimeZone.getTimeZone("Europe/Zurich"));
+        try {
+            TestDataSource dataSource = TestDataSource.newConnections(this::createConnection);
+            TemporalityJdbcHandler handler = new TemporalityJdbcHandler(dataSource, referenceHandler::getMaxValidTill);
+            MyRecordJdbcDAO dao = new MyRecordJdbcDAO(dataSource, null);
+            for (ITemporalityHandler writer : new ITemporalityHandler[] {handler, referenceHandler}) {
+                final String dataKey = writer.getClass().getSimpleName();
+                assertEquals(1, writer.writeTemporalityRecord(new MyRecord(dataKey, VALUE_A, first, max), dao));
+                assertEquals(2, writer.writeTemporalityRecord(new MyRecord(dataKey, VALUE_B, second, max), dao));
+                List<MyRecord> stored = new ArrayList<>(dao.search(new MyRecord(dataKey, null, first, max)));
+                stored.sort((a, b) -> a.getValidFrom().compareTo(b.getValidFrom()));
+                assertEquals(2, stored.size());
+                assertEquals(first, stored.get(0).getValidFrom());
+                assertEquals(second, stored.get(0).getValidTill());
+                assertEquals(second, stored.get(1).getValidFrom());
+                assertEquals(max, stored.get(1).getValidTill());
+            }
+        } finally {
+            TimeZone.setDefault(timeZone);
+        }
+
+        if (TemporalityJdbcDialect.MYSQL.equals(TemporalityJdbcDialect.detect(connection))) {
+            try (Statement statement = connection.createStatement(); ResultSet resultSet = statement.executeQuery("SELECT CAST(MIN(valid_from) AS CHAR) FROM " + JDBC_TABLE)) {
+                assertTrue(resultSet.next());
+                assertTrue(resultSet.getString(1).startsWith("2025-10-26 00:30:00"), resultSet.getString(1));
+            }
+        }
+    }
+
+
+    /**
+     * A changed text is written, although a collation which ignores the width of characters (SQL Server) treats it as equal.
+     *
+     * @throws SQLException in case of an error
+     */
+    @Test
+    public void changedCharacterWidth() throws SQLException {
+        final String wide = "m" + Character.toString(0xb2);
+        final String normal = "m2";
+        assertEquals(ONE_CHANGE, assertWrite(record(wide, T1, T5)));
+        assertEquals(ONE_CHANGE, assertWrite(record(normal, T1, T5)));
+        assertEquals(UNCHANGED, assertWrite(record(normal, T1, T5)));
+
+        final byte[] data = {1};
+        assertEquals(ONE_CHANGE, assertLobWrite(lob(wide, data, wide, T1, T5)));
+        assertEquals(ONE_CHANGE, assertLobWrite(lob(normal, data, wide, T1, T5)));
+        assertEquals(ONE_CHANGE, assertLobWrite(lob(normal, data, normal, T1, T5)));
+        assertEquals(UNCHANGED, assertLobWrite(lob(normal, data, normal, T1, T5)));
+    }
+
+
+    /**
+     * A binary data key and payload which are shorter than their columns of fixed length are found, other ones are not.
+     *
+     * @throws SQLException in case of an error
+     */
+    @Test
+    public void fixedLengthBinary() throws SQLException {
+        String type = "BINARY(4)";
+        if (TemporalityJdbcDialect.POSTGRESQL.equals(TemporalityJdbcDialect.detect(connection))) {
+            type = "BYTEA";
+        } else if (TemporalityJdbcDialect.ORACLE.equals(TemporalityJdbcDialect.detect(connection))) {
+            type = "RAW(4)";
+        }
+        final String tableName = createTableWithDataKey(type, type);
+        final byte[] value = {1};
+        try (PreparedStatement preparedStatement = connection.prepareStatement("INSERT INTO " + tableName + " (data_key, payload, valid_from) VALUES (?, ?, CURRENT_TIMESTAMP)")) {
+            preparedStatement.setBytes(1, value);
+            preparedStatement.setBytes(2, value);
+            assertEquals(1, preparedStatement.executeUpdate());
+        }
+        assertEquals(1, countBinary(tableName, value, value), type);
+        assertEquals(0, countBinary(tableName, new byte[] {2}, value), type);
+        assertEquals(0, countBinary(tableName, value, new byte[] {1, 1}), type);
+
+        // the database can return it with the zeros
+        try (Statement statement = connection.createStatement(); ResultSet resultSet = statement.executeQuery("SELECT data_key FROM " + tableName)) {
+            assertTrue(resultSet.next());
+            final int jdbcType = resultSet.getMetaData().getColumnType(1);
+            final String typeName = resultSet.getMetaData().getColumnTypeName(1);
+            assertTrue(TemporalityJdbcColumns.isSameValue(value, resultSet, 1, jdbcType, typeName), type);
+            assertFalse(TemporalityJdbcColumns.isSameValue(new byte[] {1, 1}, resultSet, 1, jdbcType, typeName), type);
+        }
+        connection.commit();
+    }
+
+
+    /**
+     * Count the rows with a binary data key and payload.
+     *
+     * @param tableName the table name
+     * @param dataKey the data key
+     * @param payload the payload
+     * @return the number of rows
+     * @throws SQLException in case of an error
+     */
+    private int countBinary(String tableName, byte[] dataKey, byte[] payload) throws SQLException {
+        TemporalityJdbcColumns columns = TemporalityJdbcColumns.read(connection, TemporalityJdbcMapping.of(MyRecord.class), tableName, 0);
+        SqlStatement statement = new SqlStatement().append("SELECT COUNT(*) FROM ").append(tableName).append(" WHERE ");
+        columns.appendDataKeyEquals(statement, "data_key", dataKey);
+        columns.appendEquals(statement, Arrays.asList((Object) payload));
+        try (PreparedStatement preparedStatement = statement.prepare(connection, 0); ResultSet resultSet = preparedStatement.executeQuery()) {
+            assertTrue(resultSet.next());
+            return resultSet.getInt(1);
+        }
+    }
+
+
+    /**
+     * A data key column of fixed length, which the database fills with spaces: the stored records are found, also with trailing
+     * spaces in the data key.
+     *
+     * @throws SQLException in case of an error
+     */
+    @Test
+    public void fixedLengthDataKey() throws SQLException {
+        final TestDataSource dataSource = TestDataSource.shared(connection);
+        for (String type : new String[] {"CHAR(10)", "NCHAR(10)"}) {
+            final String tableName = createTableWithDataKey(type);
+            MyRecordJdbcDAO dao = new MyRecordJdbcDAO(dataSource, tableName);
+            String dataKey = "abc";
+            for (ITemporalityHandler writer : new ITemporalityHandler[] {jdbcHandler, referenceHandler}) {
+                assertEquals(1, writer.writeTemporalityRecord(new MyRecord(dataKey, VALUE_A, T1, T5), dao), type);
+                assertEquals(2, writer.writeTemporalityRecord(new MyRecord(dataKey, VALUE_B, T2, T5), dao), type);
+                assertEquals(2, writer.writeTemporalityRecord(new MyRecord(dataKey + " ", VALUE_C, T3, T5), dao), type);
+                assertEquals(3, dao.search(new MyRecord(dataKey, null, T1, T5)).size(), type);
+                dataKey = "abcd";
+            }
+            connection.commit();
+        }
+    }
+
+
+    /**
+     * A table which allows only one record per data key and validTill: splitting a record (Case F, H) shortens it before its rest
+     * is inserted, also if the record is open-ended.
+     *
+     * @throws SQLException in case of an error
+     */
+    @Test
+    public void uniqueValidTill() throws SQLException {
+        for (String tableName : new String[] {REFERENCE_TABLE, JDBC_TABLE}) {
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("CREATE UNIQUE INDEX " + tableName + "_uk ON " + tableName + " (valid_till, data_key)");
+            }
+        }
+        assertWrite(record(VALUE_A, T1, T4));
+        assertWrite(record(VALUE_B, T2, T3));
+        assertWrite(record(VALUE_A, T4, T7));
+        assertWrite(record(VALUE_B, T4, T5));
+        assertEquals(5, readAll(JDBC_TABLE, false).size());
+
+        insertRow(referenceDao, KEYS[0], VALUE_A, T1, null);
+        insertRow(jdbcDao, KEYS[0], VALUE_A, T1, null);
+        assertWrite(new MyRecord(KEYS[0], VALUE_B, T2, T3));
+        assertEquals(3, rowsOf(JDBC_TABLE, KEYS[0]).size());
+
+        // a terminated record at the start of the new record is deleted before another record ends there
+        insertRow(jdbcDao, KEYS[1], VALUE_A, T1, T5);
+        insertRow(jdbcDao, KEYS[1], VALUE_C, T2, T2);
+        assertEquals(4, jdbcHandler.writeTemporalityRecord(new MyRecord(KEYS[1], VALUE_B, T2, T3), jdbcDao));
+        assertEquals(3, rowsOf(JDBC_TABLE, KEYS[1]).size());
+    }
+
+
+    /**
+     * A text as data key of a UUID column, which SQL Server returns in upper case: both handlers find the stored records.
+     *
+     * @throws SQLException in case of an error
+     */
+    @Test
+    public void uuidDataKey() throws SQLException {
+        String type = "VARCHAR(36)";
+        if (TemporalityJdbcDialect.SQL_SERVER.equals(TemporalityJdbcDialect.detect(connection))) {
+            type = "UNIQUEIDENTIFIER";
+        }
+        final String tableName = createTableWithDataKey(type);
+        MyRecordJdbcDAO dao = new MyRecordJdbcDAO(TestDataSource.shared(connection), tableName);
+        String dataKey = "0a1b2c3d-0000-0000-0000-00000000000a";
+        for (ITemporalityHandler writer : new ITemporalityHandler[] {jdbcHandler, referenceHandler}) {
+            assertEquals(1, writer.writeTemporalityRecord(new MyRecord(dataKey, VALUE_A, T1, T5), dao));
+            assertEquals(2, writer.writeTemporalityRecord(new MyRecord(dataKey, VALUE_B, T2, T5), dao));
+            dataKey = "0a1b2c3d-0000-0000-0000-00000000000b";
+        }
+    }
+
+
+    /**
+     * Create a table with another type of the data key column.
+     *
+     * @param type the type
+     * @return the table name
+     * @throws SQLException in case of an error
+     */
+    private String createTableWithDataKey(String type) throws SQLException {
+        return createTableWithDataKey(type, getColumnType(ColumnType.TEXT));
+    }
+
+
+    /**
+     * Create a table with other types of the data key and the payload column.
+     *
+     * @param type the type of the data key
+     * @param payloadType the type of the payload
+     * @return the table name
+     * @throws SQLException in case of an error
+     */
+    private String createTableWithDataKey(String type, String payloadType) throws SQLException {
+        final String tableName = "other_key_record";
+        connection.setAutoCommit(true);
+        try (Statement statement = connection.createStatement()) {
+            for (String sql : getDropTableStatements(tableName)) {
+                try {
+                    statement.execute(sql);
+                } catch (SQLException e) {
+                    // the table or sequence does not exist yet
+                    assertFalse(connection.isClosed());
+                }
+            }
+            for (String sql : getCreateTableStatements(tableName, "payload " + payloadType)) {
+                statement.execute(sql.replaceFirst("data_key VARCHAR2?\\(100\\)( COLLATE \\w+)?", "data_key " + type));
+            }
+        }
+        connection.setAutoCommit(false);
+        return tableName;
+    }
+
+
+    /**
+     * If the connection is lost during the commit, the handler says that the result is not known. Repeating the write does no
+     * harm: the record is stored once.
+     *
+     * @throws SQLException in case of an error
+     */
+    @Test
+    public void connectionLostDuringCommit() throws SQLException {
+        TestDataSource dataSource = TestDataSource.newConnections(() -> {
+            Connection own = createConnection();
+            return interceptConnection(own, new ArrayList<>(), () -> {
+                try {
+                    own.commit();
+                } catch (SQLException e) {
+                    return e;
+                }
+                return new SQLException("lost", "08006");
+            }, null);
+        });
+        TemporalityJdbcHandler handler = new TemporalityJdbcHandler(dataSource, referenceHandler::getMaxValidTill);
+        TemporalityDatabaseException e = assertThrows(TemporalityDatabaseException.class, () -> handler.writeTemporalityRecord(record(VALUE_A, T1, T3), jdbcDao));
+        assertTrue(e.getMessage().contains("not known"), e.getMessage());
+        assertTrue(e.isRepeatable());
+
+        assertEquals(0, jdbcHandler.writeTemporalityRecord(record(VALUE_A, T1, T3), jdbcDao));
+        assertEquals(1, readAll(JDBC_TABLE, false).size());
+    }
+
+
+    /**
+     * If the connection is lost during a change of the DAO, the change can be stored. Repeating an update or delete does no harm. Without primary key, repeating the insert would
+     * store it twice, so the error is not repeatable. An error while closing the statement is no error of the write.
+     *
+     * @throws SQLException in case of an error
+     */
+    @Test
+    public void connectionLostDuringChangeOfDao() throws SQLException {
+        MyRecordJdbcDAO dao = new MyRecordJdbcDAO(TestDataSource.newConnections(() -> failAfter(createConnection(), "INSERT", "executeUpdate")), null);
+        TemporalityDatabaseException e = assertThrows(TemporalityDatabaseException.class, () -> dao.write(TemporalityActionType.CREATE, record(VALUE_A, T1, T2)));
+        assertTrue(e.getMessage().contains("not known"), e.getMessage());
+        assertFalse(e.isRepeatable());
+        assertEquals(1, readAll(JDBC_TABLE, false).size());
+        connection.commit();
+
+        MyRecordJdbcDAO closeFails = new MyRecordJdbcDAO(TestDataSource.newConnections(() -> failAfter(createConnection(), "INSERT", "close")), null);
+        closeFails.write(TemporalityActionType.CREATE, record(VALUE_B, T2, T3));
+        assertEquals(2, readAll(JDBC_TABLE, false).size());
+
+        final MyRecord stored = jdbcDao.search(record(null, T1, T3)).get(0);
+        connection.commit();
+        MyRecordJdbcDAO updateFails = new MyRecordJdbcDAO(TestDataSource.newConnections(() -> failAfter(createConnection(), "UPDATE", "executeUpdate")), null);
+        e = assertThrows(TemporalityDatabaseException.class, () -> updateFails.write(TemporalityActionType.UPDATE, stored));
+        assertTrue(e.getMessage().contains("not known"), e.getMessage());
+        assertTrue(e.isRepeatable());
+        MyRecordJdbcDAO deleteFails = new MyRecordJdbcDAO(TestDataSource.newConnections(() -> failAfter(createConnection(), "DELETE", "executeUpdate")), null);
+        e = assertThrows(TemporalityDatabaseException.class, () -> deleteFails.delete(stored));
+        assertTrue(e.getMessage().contains("not known"), e.getMessage());
+        assertTrue(e.isRepeatable());
+        assertEquals(1, readAll(JDBC_TABLE, false).size());
+    }
+
+
+    /**
+     * Another write inserts the lock row of the same new data key just before this write does, in an own transaction and in a
+     * transaction of the caller: this write uses the row and sees the record of the other one.
+     *
+     * @throws SQLException in case of an error
+     */
+    @Test
+    public void lockRowInsertedByOther() throws SQLException {
+        final TemporalityJdbcHandler other = new TemporalityJdbcHandler(TestDataSource.newConnections(this::createConnection), referenceHandler::getMaxValidTill);
+        for (boolean autoCommit : new boolean[] {true, false}) {
+            final String key = "lock" + autoCommit;
+            try (Connection own = createConnection()) {
+                own.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+                own.setAutoCommit(autoCommit);
+                Connection before = beforeInsert(own, LOCK_TABLE, () -> other.writeTemporalityRecord(new MyRecord(key, VALUE_A, T1, T3), jdbcDao));
+                TemporalityJdbcHandler handler = new TemporalityJdbcHandler(TestDataSource.shared(before), referenceHandler::getMaxValidTill);
+                assertEquals(2, handler.writeTemporalityRecord(new MyRecord(key, VALUE_B, T2, T4), jdbcDao));
+                if (!autoCommit) {
+                    own.commit();
+                }
+            }
+            assertEquals(2, rowsOf(JDBC_TABLE, key).size());
+            connection.commit();
+        }
+    }
+
+
+    /**
+     * A backdated write does not lock the later records, but a later record without end is still limited to the maximum.
+     *
+     * @throws SQLException in case of an error
+     */
+    @Test
+    public void laterRecordsNotLocked() throws SQLException {
+        assertWrite(record(VALUE_A, T5, T6));
+        for (MyRecordJdbcDAO dao : new MyRecordJdbcDAO[] {referenceDao, jdbcDao}) {
+            insertRow(dao, KEY, VALUE_B, T6, null);
+        }
+        assertEquals("result 2", assertWrite(record(VALUE_C, T1, T2)));
+        connection.commit();
+        if (TemporalityJdbcDialect.MYSQL.equals(TemporalityJdbcDialect.detect(connection))) {
+            // there also the rows are locked which are read but do not match
+            return;
+        }
+        final MyRecord later = jdbcDao.search(record(null, T1, T2)).stream().filter(r -> T5.equals(r.getValidFrom())).findFirst().get();
+        connection.commit();
+        try (Connection blocking = createConnection()) {
+            blocking.setAutoCommit(false);
+            new MyRecordJdbcDAO(TestDataSource.shared(blocking), null).write(TemporalityActionType.UPDATE, later);
+            TemporalityJdbcHandler handler = new TemporalityJdbcHandler(TestDataSource.newConnections(this::createConnection), referenceHandler::getMaxValidTill, Duration.ofSeconds(5));
+            if (!TemporalityJdbcDialect.SQL_SERVER.equals(TemporalityJdbcDialect.detect(connection))) {
+                // SQL Server can scan a small table and then waits for the row
+                assertEquals(1, handler.writeTemporalityRecord(record(VALUE_C, T3, T4), jdbcDao));
+            }
+            blocking.rollback();
+        }
+    }
+
+
+    /**
+     * Another transaction inserts a record with the same new primary key just before the DAO does: the DAO updates it, in
+     * auto-commit mode and in a transaction. An error of another unique constraint is not hidden.
+     *
+     * @throws SQLException in case of an error
+     */
+    @Test
+    public void samePrimaryKeyInsertedByOther() throws SQLException {
+        MyRecordJdbcDAO other = new MyRecordJdbcDAO(TestDataSource.newConnections(this::createConnection), null);
+        long primaryKey = 500;
+        for (boolean autoCommit : new boolean[] {true, false}) {
+            final MyRecord otherRecord = new MyRecord(primaryKey, KEY, VALUE_A + primaryKey, T1, T2);
+            final MyRecord own = new MyRecord(primaryKey, KEY, VALUE_B + primaryKey, T1, T2);
+            try (Connection dataConnection = createConnection()) {
+                // with REPEATABLE READ, MySQL locks the gap of the missing row, so the other insert would wait
+                dataConnection.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+                dataConnection.setAutoCommit(autoCommit);
+                Connection before = beforeInsert(dataConnection, JDBC_TABLE, () -> other.write(TemporalityActionType.CREATE, otherRecord));
+                new MyRecordJdbcDAO(TestDataSource.shared(before), null).write(TemporalityActionType.CREATE, own);
+                if (!autoCommit) {
+                    dataConnection.commit();
+                }
+            }
+            assertTrue(readAll(JDBC_TABLE, false).contains(KEY + SEPARATOR + VALUE_B + primaryKey + SEPARATOR + T1 + SEPARATOR + T2));
+            connection.commit();
+            primaryKey++;
+        }
+        assertEquals(2, readAll(JDBC_TABLE, false).size());
+        connection.commit();
+
+        connection.setAutoCommit(true);
+        try (Statement statement = connection.createStatement()) {
+            statement.execute("CREATE UNIQUE INDEX " + JDBC_TABLE + "_uq ON " + JDBC_TABLE + " (payload)");
+        }
+        connection.setAutoCommit(false);
+        TemporalityDatabaseException e = assertThrows(TemporalityDatabaseException.class, () -> other.write(TemporalityActionType.CREATE, new MyRecord(600L, KEY, VALUE_B + 500, T3, T4)));
+        assertFalse(e.isRepeatable());
+        assertEquals(2, readAll(JDBC_TABLE, false).size());
+    }
+
+
+    /**
+     * Wrap a connection: an action runs once before the first insert into a table is prepared.
+     *
+     * @param connection the connection
+     * @param tableName the table
+     * @param action the action
+     * @return the wrapped connection
+     */
+    static Connection beforeInsert(Connection connection, String tableName, Runnable action) {
+        final AtomicBoolean done = new AtomicBoolean();
+        return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class<?>[] {Connection.class}, (proxy, method, args) -> {
+            if ("prepareStatement".equals(method.getName()) && String.valueOf(args[0]).contains("INSERT INTO " + tableName) && done.compareAndSet(false, true)) {
+                action.run();
+            }
+            try {
+                return method.invoke(connection, args);
+            } catch (InvocationTargetException e) {
+                throw e.getCause();
+            }
+        });
+    }
+
+
+    /**
+     * Wrap a connection: a method of its statements of one kind is executed, but then fails as if the connection was lost.
+     *
+     * @param connection the connection
+     * @param sql the start of the SQL text of the statements
+     * @param failingMethod the method of the statement
+     * @return the wrapped connection
+     */
+    private static Connection failAfter(Connection connection, String sql, String failingMethod) {
+        return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class<?>[] {Connection.class}, (proxy, method, args) -> {
+            try {
+                Object result = method.invoke(connection, args);
+                if (!(result instanceof PreparedStatement) || !String.valueOf(args[0]).startsWith(sql)) {
+                    return result;
+                }
+                return Proxy.newProxyInstance(PreparedStatement.class.getClassLoader(), new Class<?>[] {PreparedStatement.class}, (p, m, a) -> {
+                    try {
+                        Object statementResult = m.invoke(result, a);
+                        if (failingMethod.equals(m.getName())) {
+                            throw new SQLException("connection lost", "08006");
+                        }
+                        return statementResult;
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+            } catch (InvocationTargetException e) {
+                throw e.getCause();
+            }
+        });
+    }
+
+
+    /**
      * Create the connection.
      *
      * @return the connection
@@ -1603,6 +2365,16 @@ public abstract class AbstractTemporalityJdbcParityTest {
 
 
     /**
+     * Get the query which counts the sessions waiting for a lock.
+     *
+     * @return the query, null if the user of the test can not read it, or if it does not show each wait (H2); this is the default
+     */
+    protected String getBlockedSessionsQuery() {
+        return null;
+    }
+
+
+    /**
      * Get the statements which drop the table (and its sequence, if any); their errors are ignored.
      *
      * @param tableName the table name
@@ -1657,6 +2429,116 @@ public abstract class AbstractTemporalityJdbcParityTest {
         // end the transaction of the test connection, so it sees the committed rows of the writes (e.g. on MySQL)
         connection.commit();
         return Collections.frequency(new ArrayList<>(calls), ROLLBACK);
+    }
+
+
+    /**
+     * Wrap a connection: it signals when a write is about to lock its data key.
+     *
+     * @param connection the connection
+     * @param locking counted down before the first statement on the lock table, except the check whether it exists
+     * @return the wrapped connection
+     */
+    private static Connection signalLock(Connection connection, CountDownLatch locking) {
+        final AtomicBoolean signalled = new AtomicBoolean();
+        return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class<?>[] {Connection.class}, (proxy, method, args) -> {
+            if ("prepareStatement".equals(method.getName())) {
+                final String sql = String.valueOf(args[0]);
+                if (sql.contains(LOCK_TABLE) && !sql.contains("1 = 0") && signalled.compareAndSet(false, true)) {
+                    locking.countDown();
+                }
+            }
+            try {
+                return method.invoke(connection, args);
+            } catch (InvocationTargetException e) {
+                throw e.getCause();
+            }
+        });
+    }
+
+
+    /**
+     * Wrap a connection: before it creates a table, it waits until all others want to create it, too.
+     *
+     * @param connection the connection
+     * @param creating the barrier
+     * @return the wrapped connection
+     */
+    private static Connection waitBeforeCreateTable(Connection connection, CyclicBarrier creating) {
+        return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class<?>[] {Connection.class}, (proxy, method, args) -> {
+            if ("prepareStatement".equals(method.getName()) && String.valueOf(args[0]).startsWith("CREATE TABLE")) {
+                creating.await(30, TimeUnit.SECONDS);
+            }
+            try {
+                return method.invoke(connection, args);
+            } catch (InvocationTargetException e) {
+                throw e.getCause();
+            }
+        });
+    }
+
+
+    /**
+     * Wait until the database reports that sessions wait for a lock, at most 30 seconds or until a write has ended.
+     *
+     * @param query the query which counts these sessions
+     * @param writers the writes
+     * @return the number of waiting sessions
+     * @throws Exception in case of an error
+     */
+    private int awaitBlockedSessions(String query, List<? extends Future<Integer>> writers) throws Exception {
+        int blocked = 0;
+        final long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        try (Connection monitor = createConnection(); PreparedStatement statement = monitor.prepareStatement(query)) {
+            while (blocked < writers.size() && writers.stream().noneMatch(Future::isDone) && System.nanoTime() < end) {
+                Thread.sleep(50);
+                try (ResultSet resultSet = statement.executeQuery()) {
+                    assertTrue(resultSet.next());
+                    blocked = resultSet.getInt(1);
+                }
+            }
+        }
+        return blocked;
+    }
+
+
+    /**
+     * Check that writes wait for a lock: all of them have reached the lock, and the database reports that they wait. If the test can not ask the
+     * database, none of them may end within a second.
+     *
+     * @param locking signals that the writes have reached the lock, see {@link #signalLock(Connection, CountDownLatch)}
+     * @param writers the writes
+     * @throws Exception in case of an error, also of a write
+     */
+    private void assertWaiting(CountDownLatch locking, List<? extends Future<Integer>> writers) throws Exception {
+        assertTrue(locking.await(30, TimeUnit.SECONDS), "the writes did not reach the lock");
+        final String query = getBlockedSessionsQuery();
+        int blocked = writers.size();
+        if (query == null) {
+            Thread.sleep(1000);
+        } else {
+            blocked = awaitBlockedSessions(query, writers);
+        }
+        for (Future<Integer> writer : writers) {
+            if (writer.isDone()) {
+                // shows the error, if there is one
+                fail("the write must wait for the lock, but returned " + writer.get());
+            }
+        }
+        assertTrue(blocked >= writers.size(), "waiting sessions: " + blocked);
+    }
+
+
+    /**
+     * Get the text of a row of the data key {@link #KEY}, see {@link #readAll(String, boolean)}.
+     *
+     * @param value the payload
+     * @param validFrom the valid from
+     * @param validTill the valid till
+     * @return the text
+     */
+    private static String row(String value, Instant validFrom, Instant validTill) {
+        return KEY + SEPARATOR + value + SEPARATOR + validFrom + SEPARATOR + validTill;
     }
 
 
@@ -1738,6 +2620,7 @@ public abstract class AbstractTemporalityJdbcParityTest {
      * @throws SQLException in case of an error
      */
     private List<String> readLobs(String tableName) throws SQLException {
+        final TemporalityJdbcDialect dialect = TemporalityJdbcDialect.detect(connection);
         List<String> result = new ArrayList<>();
         try (PreparedStatement statement = connection.prepareStatement("SELECT data_key, payload_text, payload_data, payload_code, valid_from, valid_till FROM " + tableName);
              ResultSet resultSet = statement.executeQuery()) {
@@ -1753,7 +2636,7 @@ public abstract class AbstractTemporalityJdbcParityTest {
                     dataSummary = data.length + ":" + Arrays.hashCode(data);
                 }
                 result.add(resultSet.getString("data_key") + SEPARATOR + textSummary + SEPARATOR + dataSummary + SEPARATOR + resultSet.getString("payload_code") + SEPARATOR
-                           + toInstant(resultSet.getObject("valid_from", OffsetDateTime.class)) + SEPARATOR + toInstant(resultSet.getObject("valid_till", OffsetDateTime.class)));
+                           + dialect.readTimestamp(resultSet, 5) + SEPARATOR + dialect.readTimestamp(resultSet, 6));
             }
         }
         Collections.sort(result);
@@ -1799,12 +2682,13 @@ public abstract class AbstractTemporalityJdbcParityTest {
      * @throws SQLException in case of an error
      */
     private List<String> readAll(String tableName, boolean withPrimaryKey) throws SQLException {
+        final TemporalityJdbcDialect dialect = TemporalityJdbcDialect.detect(connection);
         List<String> result = new ArrayList<>();
         try (PreparedStatement statement = connection.prepareStatement("SELECT id, data_key, payload, valid_from, valid_till FROM " + tableName);
              ResultSet resultSet = statement.executeQuery()) {
             while (resultSet.next()) {
-                String text = resultSet.getString("data_key") + SEPARATOR + resultSet.getString("payload") + SEPARATOR + toInstant(resultSet.getObject("valid_from", OffsetDateTime.class))
-                              + SEPARATOR + toInstant(resultSet.getObject("valid_till", OffsetDateTime.class));
+                String text = resultSet.getString("data_key") + SEPARATOR + resultSet.getString("payload") + SEPARATOR + dialect.readTimestamp(resultSet, 4)
+                              + SEPARATOR + dialect.readTimestamp(resultSet, 5);
                 if (withPrimaryKey) {
                     text = resultSet.getLong("id") + SEPARATOR + text;
                 }
@@ -1833,20 +2717,6 @@ public abstract class AbstractTemporalityJdbcParityTest {
             }
         }
         return result;
-    }
-
-
-    /**
-     * Convert a timestamp into an instant.
-     *
-     * @param value the value, may be null
-     * @return the instant, null if the value is null
-     */
-    private Instant toInstant(OffsetDateTime value) {
-        if (value == null) {
-            return null;
-        }
-        return value.toInstant();
     }
 
 

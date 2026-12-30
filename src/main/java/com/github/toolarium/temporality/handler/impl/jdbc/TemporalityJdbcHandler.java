@@ -13,6 +13,7 @@ import com.github.toolarium.temporality.handler.impl.AbstractTemporalityHandler;
 import com.github.toolarium.temporality.handler.jdbc.AbstractJdbcDaoService;
 import com.github.toolarium.temporality.handler.jdbc.TemporalityColumn;
 import com.github.toolarium.temporality.handler.jdbc.TemporalityDatabaseException;
+import com.github.toolarium.temporality.handler.jdbc.TemporalityLockTable;
 import com.github.toolarium.temporality.handler.jdbc.TemporalityTable;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -22,7 +23,6 @@ import java.sql.SQLException;
 import java.sql.Savepoint;
 import java.time.Duration;
 import java.time.Instant;
-import java.time.OffsetDateTime;
 import java.time.temporal.TemporalUnit;
 import java.util.ArrayList;
 import java.util.EnumMap;
@@ -60,10 +60,9 @@ import org.slf4j.LoggerFactory;
  * <p><b>Auto-commit off without a transaction:</b> if nobody commits (e.g. a connection pool with auto-commit off and a call
  * outside of a transaction), the write is lost without an error. The handler can not detect this.</p>
  *
- * <p><b>Locking:</b> with a lock table ({@link TemporalityTable#lockTable()}) concurrent writes of the same data key never
- * overlap. If a joined transaction works with outdated data (isolation level stricter than READ COMMITTED), the write fails
- * with a repeatable {@link TemporalityDatabaseException}. Without a lock table concurrent writes can overlap if there is no
- * stored record to lock.</p>
+ * <p><b>Locking:</b> concurrent writes of the same data key never overlap: each write locks the row of its data key in the lock
+ * table ({@link TemporalityLockTable}) until the end of its transaction. If a joined transaction works with outdated data
+ * (isolation level stricter than READ COMMITTED), the write fails with a repeatable {@link TemporalityDatabaseException}.</p>
  *
  * <p><b>Errors:</b> a database error is thrown as {@link TemporalityDatabaseException}. After a deadlock an own transaction is
  * repeated, at most {@value #MAX_ATTEMPTS} times in total. A joined transaction can only be repeated by the caller, see
@@ -77,6 +76,7 @@ import org.slf4j.LoggerFactory;
 public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
     private static final Logger log = LoggerFactory.getLogger(TemporalityJdbcHandler.class);
     private static final int MAX_IN_LIST = 1000;
+    private static final int MAX_CACHED_TABLES = 1000;
     private static final int MAX_ATTEMPTS = 5;
     private static final int MAX_PAUSE_MILLIS = 50;
     private static final int DATA_KEY_INDEX = 4;
@@ -85,6 +85,7 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
     private static final String WHEN = " WHEN ";
     private static final String THEN = " THEN ";
     private static final String AND = " AND ";
+    private static final String OR = " OR ";
     private static final String EQUALS = " = ";
     private static final String GREATER = " > ";
     private static final String LESS = " < ";
@@ -99,16 +100,19 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
     private final DataSource dataSource;
     private final Supplier<Instant> maxValidTillSupplier;
     private final int queryTimeoutSeconds;
-    private final Map<TemporalityJdbcMapping, TemporalityJdbcColumns> columnsByMapping;
+    private final TemporalityJdbcLock dataKeyLock;
+    private final Map<List<String>, TemporalityJdbcColumns> columnsByTable;
     private volatile TemporalityJdbcDialect detectedDialect;
 
 
     /**
-     * Constructor, without query timeout.
+     * Constructor, without query timeout and with the default lock table.
      *
      * @param dataSource the data source
      * @param maxValidTillSupplier supplies the canonical maximum validTill; it should be the one of the in-memory handler
      * @throws IllegalArgumentException if dataSource or maxValidTillSupplier is null
+     * @throws IllegalStateException if the database is not supported
+     * @throws TemporalityDatabaseException if the lock table is missing and can not be created
      */
     public TemporalityJdbcHandler(DataSource dataSource, Supplier<Instant> maxValidTillSupplier) {
         this(dataSource, maxValidTillSupplier, null);
@@ -116,15 +120,35 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
 
 
     /**
-     * Constructor
+     * Constructor, with the default lock table.
      *
      * @param dataSource the data source
      * @param maxValidTillSupplier supplies the canonical maximum validTill; it should be the one of the in-memory handler
      * @param queryTimeout the maximum time a statement may take, including the wait for a lock (rounded up to seconds);
      *     null for no timeout
      * @throws IllegalArgumentException if dataSource or maxValidTillSupplier is null, or queryTimeout is zero or negative
+     * @throws IllegalStateException if the database is not supported
+     * @throws TemporalityDatabaseException if the lock table is missing and can not be created
      */
     public TemporalityJdbcHandler(DataSource dataSource, Supplier<Instant> maxValidTillSupplier, Duration queryTimeout) {
+        this(dataSource, maxValidTillSupplier, queryTimeout, null);
+    }
+
+
+    /**
+     * Constructor. It accesses the database: it checks that the lock table exists, and creates it if it is missing. It needs a
+     * connection in another thread, so do not create a handler inside of a transaction or a static initializer.
+     *
+     * @param dataSource the data source
+     * @param maxValidTillSupplier supplies the canonical maximum validTill; it should be the one of the in-memory handler
+     * @param queryTimeout the maximum time a statement may take, including the wait for a lock (rounded up to seconds);
+     *     null for no timeout
+     * @param lockTable the settings of the lock table, null for the default
+     * @throws IllegalArgumentException if dataSource or maxValidTillSupplier is null, or queryTimeout is zero or negative
+     * @throws IllegalStateException if the database is not supported
+     * @throws TemporalityDatabaseException if the lock table is missing and can not or must not be created, or if the check takes longer than a minute
+     */
+    public TemporalityJdbcHandler(DataSource dataSource, Supplier<Instant> maxValidTillSupplier, Duration queryTimeout, TemporalityLockTable lockTable) {
         if (dataSource == null) {
             throw new IllegalArgumentException("dataSource must not be null");
         }
@@ -134,7 +158,13 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
         this.dataSource = dataSource;
         this.maxValidTillSupplier = maxValidTillSupplier;
         this.queryTimeoutSeconds = SqlStatement.toTimeoutSeconds(queryTimeout);
-        this.columnsByMapping = new ConcurrentHashMap<>();
+        this.columnsByTable = new ConcurrentHashMap<>();
+        TemporalityLockTable effectiveLockTable = lockTable;
+        if (effectiveLockTable == null) {
+            effectiveLockTable = new TemporalityLockTable();
+        }
+        this.dataKeyLock = new TemporalityJdbcLock(effectiveLockTable, queryTimeoutSeconds);
+        this.dataKeyLock.initialize(dataSource);
     }
 
 
@@ -166,25 +196,43 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
             log.debug("Write temporality record: {}", toString(effectiveRecord));
         }
 
+        int result = 0;
+        boolean connected = false;
+        boolean joined = false;
         boolean written = false;
         try (Connection connection = dataSource.getConnection()) {
-            if (!connection.getAutoCommit()) {
-                return writeInJoinedTransaction(connection, mapping, effectiveRecord, localMax);
+            connected = true;
+            // first, because the classification of an error needs it
+            getDialect(connection);
+            joined = !connection.getAutoCommit();
+            if (joined) {
+                result = writeInJoinedTransaction(connection, mapping, effectiveRecord, localMax);
+            } else {
+                result = repeatInOwnTransaction(connection, mapping, effectiveRecord, localMax);
             }
-            int result = repeatInOwnTransaction(connection, mapping, effectiveRecord, localMax);
             written = true;
-            return result;
         } catch (SQLException e) {
-            // the table may have changed: read the column types again on the next write
-            columnsByMapping.remove(mapping);
+            if (written) {
+                if (log.isDebugEnabled()) {
+                    log.debug("The connection could not be closed: {}", e.getMessage(), e);
+                }
+                if (joined) {
+                    // the changes are part of the transaction of the caller, and a broken connection still fails at its commit
+                    return result;
+                }
+                throw new TemporalityDatabaseException("The temporality record is written, but the connection could not be closed: " + e.getMessage(), false, e);
+            }
+            final boolean temporary = TemporalityJdbcDialect.isTemporary(detectedDialect, e) || (!connected && TemporalityJdbcDialect.isConnectionTemporarilyMissing(detectedDialect, e));
+            if (!temporary && connected) {
+                // the table may have changed: read the column types again on the next write
+                columnsByTable.remove(mapping.getTableKey());
+            }
             if (log.isDebugEnabled()) {
                 log.debug("Could not write: {}\n-> {}", toString(effectiveRecord), e.getMessage(), e);
             }
-            if (written) {
-                throw new TemporalityDatabaseException("The temporality record is written, but the connection could not be closed: " + e.getMessage(), false, e);
-            }
-            throw new TemporalityDatabaseException("Could not write the temporality record: " + e.getMessage(), TemporalityJdbcDialect.isTemporary(detectedDialect, e), e);
+            throw new TemporalityDatabaseException("Could not write the temporality record: " + e.getMessage(), temporary, e);
         }
+        return result;
     }
 
 
@@ -253,7 +301,7 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
      * @param connection the connection
      * @return the savepoint, null if the connection does not support it (e.g. in a distributed transaction)
      */
-    private Savepoint createSavepoint(Connection connection) {
+    static Savepoint createSavepoint(Connection connection) {
         try {
             return connection.setSavepoint();
         } catch (SQLException e) {
@@ -272,7 +320,7 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
      * @param connection the connection
      * @param savepoint the savepoint, null if there is none
      */
-    private void releaseSavepoint(Connection connection, Savepoint savepoint) {
+    static void releaseSavepoint(Connection connection, Savepoint savepoint) {
         if (savepoint == null) {
             return;
         }
@@ -333,33 +381,38 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
      * @param maxValidTill the maximum validTill
      * @return the number of written and deleted records
      * @throws SQLException in case of an error
-     * @throws TemporalityDatabaseException if the record is written, but the connection could not be restored
+     * @throws TemporalityDatabaseException if the record is written, but the connection could not be restored, or if the connection
+     *         was lost during the commit
      */
     private int writeInOwnTransaction(Connection connection, TemporalityJdbcMapping mapping, ITemporalityRecord<?, ?, ?> record, Instant maxValidTill) throws SQLException {
         // A write which waited for the lock row must see the records committed in the meantime, not an older snapshot. On
-        // MySQL and MariaDB it also avoids gap locks, on which writes of different data keys would deadlock. Without a lock
-        // table the isolation level stays: there the gap locks prevent that two first writes of the same data key overlap.
-        int isolation = Connection.TRANSACTION_READ_COMMITTED;
-        if (usesLockTable(mapping, mapping.getDataKeyValues(record.getDataKey()))) {
-            isolation = connection.getTransactionIsolation();
-        }
+        // MySQL and MariaDB it also avoids gap locks, on which writes of different data keys would deadlock.
+        final int isolation = connection.getTransactionIsolation();
         final boolean changeIsolation = isolation != Connection.TRANSACTION_READ_COMMITTED;
         if (changeIsolation) {
             connection.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
         }
 
         int result;
+        boolean committing = false;
         try {
             connection.setAutoCommit(false);
             result = write(connection, mapping, record, maxValidTill, false);
+            committing = true;
             connection.commit();
         } catch (SQLException | RuntimeException | Error e) {
             rollbackOwnTransaction(connection, e, changeIsolation, isolation);
+            if (committing && e instanceof SQLException && TemporalityJdbcDialect.isConnectionLost((SQLException) e)) {
+                // repeating it does no harm: if the record is stored, it is found as identical
+                throw new TemporalityDatabaseException("The connection was lost during the commit, it is not known whether the temporality record is written. The write can be repeated: " + e.getMessage(), true, e);
+            }
             throw e;
         }
         try {
             restoreConnection(connection, changeIsolation, isolation);
-        } catch (SQLException e) {
+        } catch (SQLException | RuntimeException e) {
+            // the connection must not go back to a pool with changed settings
+            abort(connection, e);
             // not as SQLException: the write is committed and must not be repeated
             throw new TemporalityDatabaseException("The temporality record is written, but the connection could not be restored: " + e.getMessage(), false, e);
         }
@@ -369,7 +422,8 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
 
     /**
      * Roll back an own transaction and restore the connection. If the rollback fails, the connection is aborted: enabling
-     * the auto-commit mode or closing the connection could commit the partial change. The errors are added as suppressed to
+     * the auto-commit mode or closing the connection could commit the partial change. It is also aborted if it can not be
+     * restored, so a pool does not hand it out with changed settings. The errors are added as suppressed to
      * the original error.
      *
      * @param connection the connection
@@ -382,17 +436,29 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
             connection.rollback();
         } catch (SQLException | RuntimeException rollbackException) {
             cause.addSuppressed(rollbackException);
-            try {
-                connection.abort(Runnable::run);
-            } catch (SQLException | RuntimeException abortException) {
-                cause.addSuppressed(abortException);
-            }
+            abort(connection, cause);
             return;
         }
         try {
             restoreConnection(connection, changedIsolation, isolation);
         } catch (SQLException | RuntimeException restoreException) {
             cause.addSuppressed(restoreException);
+            abort(connection, cause);
+        }
+    }
+
+
+    /**
+     * Abort a connection which can not be used any more.
+     *
+     * @param connection the connection
+     * @param cause the original error; an error of the abort is added as suppressed
+     */
+    private void abort(Connection connection, Throwable cause) {
+        try {
+            connection.abort(Runnable::run);
+        } catch (SQLException | RuntimeException abortException) {
+            cause.addSuppressed(abortException);
         }
     }
 
@@ -431,24 +497,27 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
         final TemporalityJdbcColumns payloadColumns = getColumns(connection, mapping);
         final List<Object> dataKeyValues = mapping.getDataKeyValues(record.getDataKey());
         final TemporalityJdbcDialect currentDialect = getDialect(connection);
-        lock(connection, mapping, currentDialect, payloadColumns, dataKeyValues, distributed);
+        dataKeyLock.lock(connection, currentDialect, mapping.getTableName(), record.getDataKey(), distributed);
         Map<RowAction, List<Object>> actions = new EnumMap<>(RowAction.class);
         for (RowAction action : RowAction.values()) {
             actions.put(action, new ArrayList<>());
         }
         List<Object> capped = new ArrayList<>();
-        classify(connection, mapping, currentDialect, payloadColumns, record, dataKeyValues, maxValidTill, actions, capped);
+        final List<StoredRow> splitRows = classify(connection, mapping, currentDialect, payloadColumns, record, dataKeyValues, maxValidTill, actions, capped);
 
-        final Object validFrom = mapping.toJdbcTimestamp(record.getValidFrom());
-        final Object validTill = mapping.toJdbcTimestamp(record.getValidTill());
+        final Object validFrom = toJdbcTimestamp(record.getValidFrom());
+        final Object validTill = toJdbcTimestamp(record.getValidTill());
 
-        // the order matters: the rests copy the capped validTill before the record is ended
+        // The order matters: the changes themselves never let two rows overlap or end at the same time, a constraint of the table could reject that.
+        // A record is shortened before its rest is inserted, and overwritten only after its payload was copied into the rest.
         int result = delete(connection, mapping, actions.get(RowAction.OUT_OF_RANGE));
-        result += update(connection, mapping, mapping.getValidTillColumn(), mapping.toJdbcTimestamp(maxValidTill), capped);
-        result += insertRemainders(connection, mapping, concat(actions.get(RowAction.SPLIT), actions.get(RowAction.REPLACE_AND_SPLIT)), validTill);
-        result += update(connection, mapping, mapping.getValidTillColumn(), validFrom, concat(actions.get(RowAction.END_AT_START), actions.get(RowAction.SPLIT)));
+        result += update(connection, mapping, mapping.getValidTillColumn(), toJdbcTimestamp(maxValidTill), capped);
         result += delete(connection, mapping, actions.get(RowAction.DELETE));
+        result += update(connection, mapping, mapping.getValidTillColumn(), validFrom, concat(actions.get(RowAction.END_AT_START), actions.get(RowAction.SPLIT)));
         result += update(connection, mapping, mapping.getValidFromColumn(), validTill, actions.get(RowAction.START_AT_END));
+        // not counted: these records are overwritten below
+        update(connection, mapping, mapping.getValidTillColumn(), validTill, actions.get(RowAction.REPLACE_AND_SPLIT));
+        result += insertRemainders(connection, mapping, splitRows, validTill);
         result += overwrite(connection, mapping, payloadColumns, record, concat(actions.get(RowAction.REPLACE), actions.get(RowAction.REPLACE_AND_SPLIT)));
         result += overwrite(connection, mapping, payloadColumns, record, actions.get(RowAction.REPLACE_AS_UPDATE));
 
@@ -464,20 +533,26 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
 
 
     /**
-     * Get the payload columns of the table of a mapping; they are read once and checked that they can be compared exactly.
+     * Get the payload columns of the table of a mapping; they are read at the first write and then again every ten
+     * minutes, and checked that they can be compared exactly.
      *
      * @param connection the connection
      * @param mapping the mapping
      * @return the payload columns
-     * @throws IllegalStateException if a payload column has a type which the database can not compare exactly
+     * @throws IllegalStateException if a payload column has a type which the database can not compare exactly, or a validity column has a
+     *         type which does not store an exact point in time
      * @throws SQLException in case of an error
      */
     private TemporalityJdbcColumns getColumns(Connection connection, TemporalityJdbcMapping mapping) throws SQLException {
-        TemporalityJdbcColumns result = columnsByMapping.get(mapping);
-        if (result == null) {
+        TemporalityJdbcColumns result = columnsByTable.get(mapping.getTableKey());
+        if (result == null || result.isOutdated()) {
             result = TemporalityJdbcColumns.read(connection, mapping, mapping.getTableName(), queryTimeoutSeconds);
             result.checkComparable();
-            columnsByMapping.put(mapping, result);
+            if (columnsByTable.size() >= MAX_CACHED_TABLES) {
+                // e.g. an application with a table per tenant: they are read again when they are needed
+                columnsByTable.clear();
+            }
+            columnsByTable.put(mapping.getTableKey(), result);
         }
         return result;
     }
@@ -501,172 +576,6 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
 
 
     /**
-     * Tells whether a data key is locked with the lock table: if there is one and the data key is not null.
-     *
-     * @param mapping the mapping
-     * @param dataKeyValues the data key values
-     * @return true if the lock table is used
-     */
-    private boolean usesLockTable(TemporalityJdbcMapping mapping, List<Object> dataKeyValues) {
-        return mapping.getLockTableName() != null && !dataKeyValues.contains(null);
-    }
-
-
-    /**
-     * Lock the data key until the end of the transaction. With a lock table the row of the data key in the lock table is
-     * locked; it is inserted if it is missing, so also the first write of a new data key is locked. On MySQL and MariaDB
-     * it is always inserted first (an existing row is locked by the insert), because a locking read of a missing row takes
-     * a gap lock, and two first writes would then deadlock on their inserts. Without a lock table (or with a null data key)
-     * the stored records of the data key are locked. This does not serialize all writes: a write which waited for records
-     * deleted by another write holds no lock afterwards.
-     *
-     * @param connection the connection
-     * @param mapping the mapping
-     * @param dialect the dialect
-     * @param columns the columns of the record table
-     * @param dataKeyValues the data key values
-     * @param distributed true in a distributed transaction on SQL Server: the range of a missing row is locked, too, so the
-     *     insert of the row is never rejected as duplicate; an error would end the distributed transaction
-     * @throws SQLException in case of an error
-     * @throws TemporalityDatabaseException if the row of the data key in the lock table can not be locked
-     */
-    private void lock(Connection connection, TemporalityJdbcMapping mapping, TemporalityJdbcDialect dialect, TemporalityJdbcColumns columns, List<Object> dataKeyValues, boolean distributed) throws SQLException {
-        final String lockTable = mapping.getLockTableName();
-        if (!usesLockTable(mapping, dataKeyValues)) {
-            lockRows(connection, mapping, dialect, columns, mapping.getTableName(), dataKeyValues, true);
-            return;
-        }
-
-        int lockedRows;
-        SQLException duplicate = null;
-        if (TemporalityJdbcDialect.MYSQL.equals(dialect)) {
-            insertOrLockRow(connection, mapping, lockTable, dataKeyValues);
-            lockedRows = lockRows(connection, mapping, dialect, columns, lockTable, dataKeyValues, distributed);
-        } else {
-            lockedRows = lockRows(connection, mapping, dialect, columns, lockTable, dataKeyValues, distributed);
-            if (lockedRows == 0) {
-                duplicate = insertLockRow(connection, mapping, dialect, lockTable, dataKeyValues, distributed);
-                lockedRows = lockRows(connection, mapping, dialect, columns, lockTable, dataKeyValues, distributed);
-            }
-        }
-
-        if (lockedRows == 0) {
-            // the row of another write exists, but this transaction does not see it: with an isolation level stricter than READ
-            // COMMITTED it works with outdated data, and a new transaction sees the row
-            final boolean outdated = connection.getTransactionIsolation() > Connection.TRANSACTION_READ_COMMITTED;
-            throw new TemporalityDatabaseException("Could not lock the data key in the lock table " + lockTable + ": its row is not visible to this transaction", outdated, duplicate);
-        }
-
-        if (!TemporalityJdbcDialect.MYSQL.equals(dialect)) {
-            // A changed row lets the database reject a later write which works with outdated data (isolation level stricter than
-            // READ COMMITTED), a lock alone does not. MySQL and MariaDB do not need it: their locking reads see the latest rows.
-            final String dataKeyColumn = mapping.getDataKeyColumns().get(0);
-            SqlStatement statement = new SqlStatement().append("UPDATE ").append(lockTable).append(" SET ").append(dataKeyColumn).append(EQUALS).append(dataKeyColumn);
-            appendDataKeyCondition(statement, mapping, columns, dataKeyValues);
-            executeUpdate(connection, statement);
-        }
-    }
-
-
-    /**
-     * Lock the rows of the data key in a table until the end of the transaction.
-     *
-     * @param connection the connection
-     * @param mapping the mapping
-     * @param dialect the dialect
-     * @param columns the columns of the record table
-     * @param tableName the record table or the lock table
-     * @param dataKeyValues the data key values
-     * @param lockRange true to lock also the range of the data key on SQL Server
-     * @return the number of locked rows
-     * @throws SQLException in case of an error
-     */
-    private int lockRows(Connection connection, TemporalityJdbcMapping mapping, TemporalityJdbcDialect dialect, TemporalityJdbcColumns columns, String tableName, List<Object> dataKeyValues, boolean lockRange)
-            throws SQLException {
-        SqlStatement statement = new SqlStatement().append("SELECT ").append(mapping.getDataKeyColumns().get(0)).append(FROM);
-        appendLockedTable(statement, tableName, dialect, lockRange);
-        appendDataKeyCondition(statement, mapping, columns, dataKeyValues);
-        appendForUpdate(statement, dialect);
-
-        int result = 0;
-        try (PreparedStatement preparedStatement = prepare(connection, statement); ResultSet resultSet = preparedStatement.executeQuery()) {
-            while (resultSet.next()) {
-                // consume, the rows are locked
-                resultSet.getObject(1);
-                result++;
-            }
-        }
-        return result;
-    }
-
-
-    /**
-     * Insert the row of the data key into the lock table, or lock the existing row (MySQL and MariaDB). A plain insert would
-     * take only a shared lock on an existing row: several waiting writes would get it together and then deadlock on the
-     * exclusive lock. {@code ON DUPLICATE KEY UPDATE} takes the exclusive lock at once.
-     *
-     * @param connection the connection
-     * @param mapping the mapping
-     * @param lockTable the lock table
-     * @param dataKeyValues the data key values
-     * @throws SQLException in case of an error
-     */
-    private void insertOrLockRow(Connection connection, TemporalityJdbcMapping mapping, String lockTable, List<Object> dataKeyValues) throws SQLException {
-        final String dataKeyColumn = mapping.getDataKeyColumns().get(0);
-        executeUpdate(connection, new SqlStatement().append(INSERT_INTO).append(lockTable).append(" (").append(dataKeyColumn).append(VALUES).params(dataKeyValues)
-                                                    .append(") ON DUPLICATE KEY UPDATE ").append(dataKeyColumn).append(EQUALS).append(dataKeyColumn));
-    }
-
-
-    /**
-     * Insert the row of the data key into the lock table. If another write inserts it at the same time, the database
-     * rejects the second insert as duplicate (after the first one committed); only this insert is undone, the row is locked
-     * next.
-     *
-     * <p>It works without savepoints (e.g. in a distributed transaction): PostgreSQL, where an error aborts the whole
-     * transaction, skips the duplicate without an error; the other databases undo only the failed statement.</p>
-     *
-     * @param connection the connection
-     * @param mapping the mapping
-     * @param dialect the dialect
-     * @param lockTable the lock table
-     * @param dataKeyValues the data key values
-     * @param distributed true in a distributed transaction on SQL Server: the insert is not rejected, no savepoint is used
-     * @return the error of the insert if it was rejected as duplicate, otherwise null
-     * @throws SQLException in case of any other error
-     */
-    private SQLException insertLockRow(Connection connection, TemporalityJdbcMapping mapping, TemporalityJdbcDialect dialect, String lockTable, List<Object> dataKeyValues, boolean distributed) throws SQLException {
-        SqlStatement statement = new SqlStatement().append(INSERT_INTO).append(lockTable).append(" (").append(String.join(COMMA, mapping.getDataKeyColumns()))
-                                                   .append(VALUES).params(dataKeyValues).append(CLOSE);
-        if (TemporalityJdbcDialect.POSTGRESQL.equals(dialect)) {
-            executeUpdate(connection, statement.append(" ON CONFLICT DO NOTHING"));
-            return null;
-        }
-        if (distributed) {
-            executeUpdate(connection, statement);
-            return null;
-        }
-
-        final Savepoint savepoint = createSavepoint(connection);
-        try {
-            executeUpdate(connection, statement);
-            return null;
-        } catch (SQLException e) {
-            if (!dialect.isDuplicateKey(e)) {
-                throw e;
-            }
-            if (log.isDebugEnabled()) {
-                log.debug("Lock row exists already (inserted by another write): {}", e.getMessage(), e);
-            }
-            if (savepoint != null) {
-                connection.rollback(savepoint);
-            }
-            return e;
-        }
-    }
-
-
-    /**
      * Decide per stored record of the data key what to do with it. Only the primary key, the validity and the action
      * are read, not the records. The conditions are the ones of the in-memory temporality handler. It is a locking read:
      * it reads the latest committed rows also in a transaction with an older snapshot (e.g. REPEATABLE READ on MySQL).
@@ -682,19 +591,20 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
      * @param maxValidTill the maximum validTill
      * @param actions the primary keys by action, filled by this method
      * @param capped the primary keys of the records whose validTill is capped to the maximum, filled by this method
+     * @return the records which are split, with their validTill
      * @throws SQLException in case of an error
      */
-    private void classify(Connection connection, TemporalityJdbcMapping mapping, TemporalityJdbcDialect dialect, TemporalityJdbcColumns payloadColumns, ITemporalityRecord<?, ?, ?> record, List<Object> dataKeyValues, Instant maxValidTill,
+    private List<StoredRow> classify(Connection connection, TemporalityJdbcMapping mapping, TemporalityJdbcDialect dialect, TemporalityJdbcColumns payloadColumns, ITemporalityRecord<?, ?, ?> record, List<Object> dataKeyValues, Instant maxValidTill,
             Map<RowAction, List<Object>> actions, List<Object> capped) throws SQLException {
-        final Object max = mapping.toJdbcTimestamp(maxValidTill);
-        final Object validFrom = mapping.toJdbcTimestamp(record.getValidFrom());
-        final Object validTill = mapping.toJdbcTimestamp(record.getValidTill());
+        final Object max = toJdbcTimestamp(maxValidTill);
+        final Object validFrom = toJdbcTimestamp(record.getValidFrom());
+        final Object validTill = toJdbcTimestamp(record.getValidTill());
         final String fromColumn = mapping.getValidFromColumn();
         final String tillColumn = mapping.getValidTillColumn();
         final SqlStatement statement = new SqlStatement();
 
         statement.append("SELECT ").append(mapping.getPrimaryKeyColumn())
-                 .append(", CASE WHEN ").append(tillColumn).append(IS_NULL).append(" OR ").append(tillColumn).append(GREATER).param(max).append(" THEN 1 ELSE 0 END, CASE");
+                 .append(", CASE WHEN ").append(tillColumn).append(IS_NULL).append(OR).append(tillColumn).append(GREATER).param(max).append(" THEN 1 ELSE 0 END, CASE");
 
         // validFrom at or after the maximum validTill
         statement.append(WHEN).append(fromColumn).append(" >= ").param(max).append(THEN).append(literal(RowAction.OUT_OF_RANGE));
@@ -735,19 +645,34 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
         statement.append(", CASE WHEN ").append(fromColumn).append(EQUALS).param(validFrom).append(" THEN 1 ELSE 0 END, ").append(tillColumn);
 
         statement.append(FROM);
-        appendLockedTable(statement, mapping.getTableName(), dialect, !usesLockTable(mapping, dataKeyValues));
+        dialect.appendLockedTable(statement, mapping.getTableName(), false);
         appendDataKeyCondition(statement, mapping, payloadColumns, dataKeyValues);
         if (TemporalityJdbcDialect.MYSQL.equals(dialect)) {
             // same condition, but not as index range: a locking range read also waits for the first row after the range, which
             // belongs to the next data key
             statement.append(" AND CASE WHEN ").append(tillColumn).append(LESS).param(validFrom).append(" THEN 0 ELSE 1 END = 1");
         } else {
-            statement.append(AND).append("(").append(tillColumn).append(IS_NULL).append(" OR ").append(tillColumn).append(" >= ").param(validFrom).append(CLOSE);
+            statement.append(AND).append("(").append(tillColumn).append(IS_NULL).append(OR).append(tillColumn).append(" >= ").param(validFrom).append(CLOSE);
         }
-        appendForUpdate(statement, dialect);
+        if (record.getValidTill().isBefore(maxValidTill)) {
+            // Leave out the later records, except those which must be deleted or capped because of the maximum, and those which end
+            // at or before the end of the new record (zero length). On MySQL not as index condition, see above.
+            String end = CLOSE;
+            if (TemporalityJdbcDialect.MYSQL.equals(dialect)) {
+                statement.append(" AND CASE WHEN (");
+                end = ") THEN 1 ELSE 0 END = 1";
+            } else {
+                statement.append(" AND (");
+            }
+            statement.append(fromColumn).append(LESS).param(validTill).append(OR).append(fromColumn).append(" >= ").param(max)
+                     .append(OR).append(tillColumn).append(GREATER).param(max).append(OR).append(tillColumn).append(IS_NULL)
+                     .append(OR).append(tillColumn).append(LESS_EQUAL).param(validTill).append(end);
+        }
+        dialect.appendForUpdate(statement, queryTimeoutSeconds);
 
-        final List<SameStartRow> sameStartRows = new ArrayList<>();
-        try (PreparedStatement preparedStatement = prepare(connection, statement); ResultSet resultSet = preparedStatement.executeQuery()) {
+        final List<StoredRow> sameStartRows = new ArrayList<>();
+        final List<StoredRow> splitRows = new ArrayList<>();
+        try (PreparedStatement preparedStatement = prepare(connection, statement); ResultSet resultSet = dialect.queryRecords(preparedStatement)) {
             final ResultSetMetaData metaData = resultSet.getMetaData();
             final int dataKeyType = metaData.getColumnType(DATA_KEY_INDEX);
             final String dataKeyTypeName = metaData.getColumnTypeName(DATA_KEY_INDEX);
@@ -761,23 +686,41 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
                 if (!RowAction.OUT_OF_RANGE.equals(action) && resultSet.getInt(2) == 1) {
                     capped.add(primaryKey);
                 }
-                if (resultSet.getInt(SAME_START_INDEX) == 1 && !RowAction.OUT_OF_RANGE.equals(action) && !RowAction.DELETE.equals(action)) {
+                final boolean sameStart = resultSet.getInt(SAME_START_INDEX) == 1;
+                Instant effectiveValidTill = dialect.readTimestamp(resultSet, VALID_TILL_INDEX);
+                if (effectiveValidTill == null || effectiveValidTill.isAfter(maxValidTill)) {
+                    effectiveValidTill = maxValidTill;
+                }
+                StoredRow row = new StoredRow(primaryKey, action, effectiveValidTill);
+                if (sameStart && !RowAction.OUT_OF_RANGE.equals(action) && !RowAction.DELETE.equals(action)) {
                     // starts with the new record and ends with or after it
-                    OffsetDateTime storedValidTill = resultSet.getObject(VALID_TILL_INDEX, OffsetDateTime.class);
-                    Instant effectiveValidTill = maxValidTill;
-                    if (storedValidTill != null && storedValidTill.toInstant().isBefore(maxValidTill)) {
-                        effectiveValidTill = storedValidTill.toInstant();
-                    }
-                    sameStartRows.add(new SameStartRow(primaryKey, action, effectiveValidTill));
+                    sameStartRows.add(row);
                 } else {
-                    actions.get(action).add(primaryKey);
+                    addAction(row, action, actions, splitRows);
                 }
             }
         }
-        resolveSameStart(sameStartRows, record, actions);
+        resolveSameStart(sameStartRows, record, actions, splitRows);
 
         if (log.isDebugEnabled()) {
             log.debug("Actions: {}, capped: {}", actions, capped);
+        }
+        return splitRows;
+    }
+
+
+    /**
+     * Add the action of a stored record.
+     *
+     * @param row the row
+     * @param action the action
+     * @param actions the primary keys by action, extended by this method
+     * @param splitRows the records which are split, extended by this method
+     */
+    private void addAction(StoredRow row, RowAction action, Map<RowAction, List<Object>> actions, List<StoredRow> splitRows) {
+        actions.get(action).add(row.primaryKey);
+        if (RowAction.SPLIT.equals(action) || RowAction.REPLACE_AND_SPLIT.equals(action)) {
+            splitRows.add(row);
         }
     }
 
@@ -791,14 +734,15 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
      * @param rows the rows which start with the new record and end with or after it
      * @param record the new record
      * @param actions the primary keys by action, extended by this method
+     * @param splitRows the records which are split, extended by this method
      */
-    private void resolveSameStart(List<SameStartRow> rows, ITemporalityRecord<?, ?, ?> record, Map<RowAction, List<Object>> actions) {
+    private void resolveSameStart(List<StoredRow> rows, ITemporalityRecord<?, ?, ?> record, Map<RowAction, List<Object>> actions, List<StoredRow> splitRows) {
         // if several end last, the one with the lowest primary key counts
         rows.sort((first, second) -> comparePrimaryKeys(first.primaryKey, second.primaryKey));
-        SameStartRow last = null;
-        SameStartRow identical = null;
-        SameStartRow samePrimaryKey = null;
-        for (SameStartRow row : rows) {
+        StoredRow last = null;
+        StoredRow identical = null;
+        StoredRow samePrimaryKey = null;
+        for (StoredRow row : rows) {
             if (last == null || row.validTill.isAfter(last.validTill)) {
                 last = row;
             }
@@ -809,7 +753,7 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
                 samePrimaryKey = row;
             }
         }
-        SameStartRow current = identical;
+        StoredRow current = identical;
         if (current == null) {
             current = samePrimaryKey;
         }
@@ -817,7 +761,7 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
             last = current;
         }
 
-        for (SameStartRow row : rows) {
+        for (StoredRow row : rows) {
             RowAction action = RowAction.DELETE;
             if (row == last && (current == null || current == last)) {
                 action = row.action; // like a single record
@@ -828,7 +772,7 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
             } else if (row == current) {
                 action = RowAction.REPLACE;
             }
-            actions.get(action).add(row.primaryKey);
+            addAction(row, action, actions, splitRows);
         }
     }
 
@@ -888,21 +832,23 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
      *
      * @param connection the connection
      * @param mapping the mapping
-     * @param primaryKeys the primary keys of the records to copy
+     * @param rows the records to copy, with their validTill before they were shortened
      * @param validFrom the validFrom of the remainders (the validTill of the new record)
      * @return the number of inserted records
      * @throws SQLException in case of an error
      */
-    private int insertRemainders(Connection connection, TemporalityJdbcMapping mapping, List<Object> primaryKeys, Object validFrom) throws SQLException {
+    private int insertRemainders(Connection connection, TemporalityJdbcMapping mapping, List<StoredRow> rows, Object validFrom) throws SQLException {
+        final TemporalityJdbcColumns tableColumns = getColumns(connection, mapping);
         int result = 0;
-        for (Object primaryKey : primaryKeys) {
+        for (StoredRow row : rows) {
             List<String> copiedColumns = new ArrayList<>(mapping.getDataKeyColumns());
             copiedColumns.addAll(mapping.getPayloadColumns());
             String columns = String.join(COMMA, copiedColumns);
             SqlStatement statement = new SqlStatement().append(INSERT_INTO).append(mapping.getTableName())
                     .append(" (").append(columns).append(COMMA).append(mapping.getValidFromColumn()).append(COMMA).append(mapping.getValidTillColumn())
-                    .append(") SELECT ").append(columns).append(COMMA).param(validFrom).append(COMMA).append(mapping.getValidTillColumn())
-                    .append(FROM).append(mapping.getTableName()).append(WHERE).append(mapping.getPrimaryKeyColumn()).append(EQUALS).param(primaryKey);
+                    .append(") SELECT ").append(columns).append(COMMA).param(validFrom).append(COMMA).param(toJdbcTimestamp(row.validTill))
+                    .append(FROM).append(mapping.getTableName()).append(WHERE);
+            tableColumns.appendPrimaryKeyEquals(statement, mapping.getPrimaryKeyColumn(), row.primaryKey);
             result += executeUpdate(connection, statement);
         }
         return result;
@@ -929,9 +875,9 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
         columns.addAll(mapping.getPayloadColumns());
         values.addAll(payloadColumns.toBindValues(mapping.getPayloadValues(record)));
         columns.add(mapping.getValidFromColumn());
-        values.add(mapping.toJdbcTimestamp(record.getValidFrom()));
+        values.add(toJdbcTimestamp(record.getValidFrom()));
         columns.add(mapping.getValidTillColumn());
-        values.add(mapping.toJdbcTimestamp(record.getValidTill()));
+        values.add(toJdbcTimestamp(record.getValidTill()));
         executeUpdate(connection, new SqlStatement().append(INSERT_INTO).append(mapping.getTableName()).append(" (").append(String.join(COMMA, columns)).append(VALUES).params(values).append(CLOSE));
         return 1;
     }
@@ -949,11 +895,34 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
      */
     private int executeForPrimaryKeys(Connection connection, TemporalityJdbcMapping mapping, Supplier<SqlStatement> statementSupplier, List<Object> primaryKeys)
             throws SQLException {
+        final TemporalityJdbcColumns tableColumns = getColumns(connection, mapping);
         int result = 0;
         for (int start = 0; start < primaryKeys.size(); start += MAX_IN_LIST) {
             List<Object> chunk = primaryKeys.subList(start, Math.min(start + MAX_IN_LIST, primaryKeys.size()));
-            SqlStatement statement = statementSupplier.get().append(WHERE).append(mapping.getPrimaryKeyColumn()).append(" IN (").params(chunk).append(CLOSE);
+            SqlStatement statement = statementSupplier.get().append(WHERE);
+            tableColumns.appendPrimaryKeyIn(statement, mapping.getPrimaryKeyColumn(), fillUp(chunk));
             result += executeUpdate(connection, statement);
+        }
+        return result;
+    }
+
+
+    /**
+     * Repeat the last primary key until the number of primary keys is a power of two or the maximum, so the database gets only a
+     * few different SQL texts and can reuse their execution plans.
+     *
+     * @param primaryKeys the primary keys, not empty
+     * @return the primary keys
+     */
+    static List<Object> fillUp(List<Object> primaryKeys) {
+        int size = 1;
+        while (size < primaryKeys.size()) {
+            size *= 2;
+        }
+        size = Math.min(size, MAX_IN_LIST);
+        List<Object> result = new ArrayList<>(primaryKeys);
+        while (result.size() < size) {
+            result.add(primaryKeys.get(primaryKeys.size() - 1));
         }
         return result;
     }
@@ -1004,55 +973,15 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
         columns.addAll(mapping.getPayloadColumns());
         values.addAll(payloadColumns.toBindValues(mapping.getPayloadValues(record)));
         columns.add(mapping.getValidFromColumn());
-        values.add(mapping.toJdbcTimestamp(record.getValidFrom()));
+        values.add(toJdbcTimestamp(record.getValidFrom()));
         columns.add(mapping.getValidTillColumn());
-        values.add(mapping.toJdbcTimestamp(record.getValidTill()));
+        values.add(toJdbcTimestamp(record.getValidTill()));
 
         for (int i = 0; i < columns.size(); i++) {
             if (i > 0) {
                 statement.append(COMMA);
             }
             statement.append(columns.get(i)).append(EQUALS).param(values.get(i));
-        }
-    }
-
-
-    /**
-     * Append the table of a locking read; on SQL Server with the lock hint.
-     *
-     * @param statement the statement
-     * @param tableName the table
-     * @param dialect the dialect
-     * @param lockRange true to lock also the range of the data key on SQL Server, so no row can be inserted; the range
-     *     reaches up to the next data key, so it is only used if no lock table protects the data key, or for the lock table
-     *     itself in a distributed transaction
-     */
-    private void appendLockedTable(SqlStatement statement, String tableName, TemporalityJdbcDialect dialect, boolean lockRange) {
-        statement.append(tableName);
-        if (TemporalityJdbcDialect.SQL_SERVER.equals(dialect)) {
-            if (lockRange) {
-                statement.append(" WITH (UPDLOCK, HOLDLOCK)");
-            } else {
-                statement.append(" WITH (UPDLOCK)");
-            }
-        }
-    }
-
-
-    /**
-     * Append the end of a locking read: {@code FOR UPDATE}, except on SQL Server (lock hint on the table).
-     * On Oracle with a query timeout, {@code WAIT n} lets the database end the wait for a lock, because the
-     * query timeout of the driver may not end it.
-     *
-     * @param statement the statement
-     * @param dialect the dialect
-     */
-    private void appendForUpdate(SqlStatement statement, TemporalityJdbcDialect dialect) {
-        if (!TemporalityJdbcDialect.SQL_SERVER.equals(dialect)) {
-            statement.append(" FOR UPDATE");
-            if (TemporalityJdbcDialect.ORACLE.equals(dialect) && queryTimeoutSeconds > 0) {
-                statement.append(" WAIT " + queryTimeoutSeconds);
-            }
         }
     }
 
@@ -1086,7 +1015,7 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
      */
     private SqlStatement appendEffectiveValidTill(SqlStatement statement, TemporalityJdbcMapping mapping, Instant maxValidTill, String operator, Instant value) {
         final String tillColumn = mapping.getValidTillColumn();
-        final Object max = mapping.toJdbcTimestamp(maxValidTill);
+        final Object max = toJdbcTimestamp(maxValidTill);
         final int comparison = maxValidTill.compareTo(value);
         boolean maxMatches = comparison == 0 && (LESS_EQUAL.equals(operator) || EQUALS.equals(operator));
         if (comparison < 0) {
@@ -1097,12 +1026,23 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
 
         if (maxMatches) {
             // capped records match, others if their validTill matches
-            return statement.append("(").append(tillColumn).append(IS_NULL).append(" OR ").append(tillColumn).append(GREATER).param(max)
-                            .append(" OR ").append(tillColumn).append(operator).param(mapping.toJdbcTimestamp(value)).append(CLOSE);
+            return statement.append("(").append(tillColumn).append(IS_NULL).append(OR).append(tillColumn).append(GREATER).param(max)
+                            .append(OR).append(tillColumn).append(operator).param(toJdbcTimestamp(value)).append(CLOSE);
         }
 
         // only records which are not capped and whose validTill matches
-        return statement.append("(").append(tillColumn).append(LESS_EQUAL).param(max).append(AND).append(tillColumn).append(operator).param(mapping.toJdbcTimestamp(value)).append(CLOSE);
+        return statement.append("(").append(tillColumn).append(LESS_EQUAL).param(max).append(AND).append(tillColumn).append(operator).param(toJdbcTimestamp(value)).append(CLOSE);
+    }
+
+
+    /**
+     * Convert an instant into the JDBC value of a validity column; the dialect is detected before.
+     *
+     * @param instant the instant
+     * @return the JDBC value
+     */
+    private Object toJdbcTimestamp(Instant instant) {
+        return detectedDialect.toJdbcTimestamp(instant);
     }
 
 
@@ -1169,9 +1109,9 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
 
 
     /**
-     * A stored record which starts with the new record and ends with or after it.
+     * A stored record of the data key.
      */
-    private static final class SameStartRow {
+    private static final class StoredRow {
         private final Object primaryKey;
         private final RowAction action;
         private final Instant validTill;
@@ -1184,7 +1124,7 @@ public final class TemporalityJdbcHandler extends AbstractTemporalityHandler {
          * @param action the action if it is the only one
          * @param validTill the validTill, capped to the maximum
          */
-        SameStartRow(Object primaryKey, RowAction action, Instant validTill) {
+        StoredRow(Object primaryKey, RowAction action, Instant validTill) {
             this.primaryKey = primaryKey;
             this.action = action;
             this.validTill = validTill;

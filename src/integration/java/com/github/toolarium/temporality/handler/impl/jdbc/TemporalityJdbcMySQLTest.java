@@ -25,7 +25,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 public class TemporalityJdbcMySQLTest extends AbstractTemporalityJdbcParityTest {
 
     @Container
-    private static final MySQLContainer<?> MYSQL = new MySQLContainer<>("mysql:8.0").withCommand("--default-time-zone=+00:00");
+    private static final MySQLContainer<?> MYSQL = new MySQLContainer<>("mysql:8.0.46").withCommand("--default-time-zone=+00:00");
 
 
     /**

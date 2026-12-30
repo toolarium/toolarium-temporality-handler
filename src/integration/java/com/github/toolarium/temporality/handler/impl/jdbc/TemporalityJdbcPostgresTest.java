@@ -26,7 +26,7 @@ public class TemporalityJdbcPostgresTest extends AbstractTemporalityJdbcParityTe
 
     // wait for the log line and for the published port: with some Docker engines (e.g. on WSL2) the port is reachable later
     @Container
-    private static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine")
+    private static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16.16-alpine")
             .waitingFor(new WaitAllStrategy()
                 .withStrategy(Wait.forLogMessage(".*database system is ready to accept connections.*\\s", 2))
                 .withStrategy(Wait.forListeningPort())
@@ -52,6 +52,15 @@ public class TemporalityJdbcPostgresTest extends AbstractTemporalityJdbcParityTe
         dataSource.setUser(POSTGRES.getUsername());
         dataSource.setPassword(POSTGRES.getPassword());
         return dataSource;
+    }
+
+
+    /**
+     * @see com.github.toolarium.temporality.handler.impl.jdbc.AbstractTemporalityJdbcParityTest#getBlockedSessionsQuery()
+     */
+    @Override
+    protected String getBlockedSessionsQuery() {
+        return "SELECT COUNT(*) FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0";
     }
 
 

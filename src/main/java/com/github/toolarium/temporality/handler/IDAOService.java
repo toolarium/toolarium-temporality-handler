@@ -15,15 +15,22 @@ import java.util.List;
  *
  * <p><b>Transactions:</b> one call of the temporality handler or normalizer can result in several
  * {@code search}, {@code write} and {@code delete} calls. Run each such call in one transaction, so a failure
- * rolls back all of its changes. Concurrent calls for the same data key must be serialized, e.g. by locking
- * the records of the data key in {@link #search(Object)} ({@code SELECT ... FOR UPDATE}); otherwise
- * concurrent writes can overwrite each other.</p>
+ * rolls back all of its changes.</p>
+ *
+ * <p><b>Concurrency:</b> concurrent calls for the same data key must run one after the other, otherwise the stored records can
+ * overlap. The JDBC temporality handler ensures this itself. With the other handler and the normalizer, take a lock per data key
+ * before the call and keep it until the end of the transaction, e.g. the row of the data key in a separate table. Locking the records
+ * in {@link #search(Object)} ({@code SELECT ... FOR UPDATE}) is not enough: a new data key has no records to lock yet. If the JDBC
+ * temporality handler writes the same records, take this lock before its calls, too: the others do not wait for its own lock.</p>
  *
  * @param <R> the generic record type.
  */
 public interface IDAOService<R> {
     /**
-     * Write the record
+     * Write the record.
+     *
+     * <p>The record can be the object which was passed to the temporality handler, or a copy of it. So a primary key which the DAO sets
+     * on it does not always reach the caller: search the stored record to get its primary key.</p>
      *
      * @param temporalityActionType the temporality action type
      * @param record the record
@@ -40,10 +47,16 @@ public interface IDAOService<R> {
 
 
     /**
-     * Search
+     * Search the records of the data key of the filter.
+     *
+     * <p>The data key can be {@code null}, then the records without data key are searched. In SQL this needs {@code IS NULL}: a
+     * comparison with {@code =} finds nothing, and each write would store an overlapping record.</p>
+     *
+     * <p>Each record must have its primary key, and the list must not contain {@code null}; otherwise the temporality handler throws an
+     * {@link IllegalStateException} before it changes anything.</p>
      *
      * @param recordFilter the record for filtering
-     * @return the record list
+     * @return the record list, empty or null if there are no records
      */
     List<R> search(R recordFilter);
 

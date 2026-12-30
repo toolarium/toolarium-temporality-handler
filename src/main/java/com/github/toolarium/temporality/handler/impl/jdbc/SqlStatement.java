@@ -38,8 +38,10 @@ public final class SqlStatement {
      *
      * @param text the text
      * @return this statement
+     * @throws IllegalArgumentException if text is null
      */
     public SqlStatement append(String text) {
+        checkNotNull("text", text);
         sql.append(text);
         return this;
     }
@@ -65,8 +67,10 @@ public final class SqlStatement {
      *
      * @param values the values
      * @return this statement
+     * @throws IllegalArgumentException if values is null, or a value is an enum or an instant
      */
     public SqlStatement params(List<?> values) {
+        checkNotNull("values", values);
         for (int i = 0; i < values.size(); i++) {
             if (i > 0) {
                 sql.append(", ");
@@ -82,8 +86,10 @@ public final class SqlStatement {
      *
      * @param preparedStatement the prepared statement of {@link #getSql()}
      * @throws SQLException in case of an error
+     * @throws IllegalArgumentException if preparedStatement is null
      */
     public void bind(PreparedStatement preparedStatement) throws SQLException {
+        checkNotNull("preparedStatement", preparedStatement);
         for (int i = 0; i < parameters.size(); i++) {
             Object parameter = parameters.get(i);
             if (parameter instanceof LargeObject) {
@@ -104,8 +110,10 @@ public final class SqlStatement {
      * @param queryTimeoutSeconds the query timeout in seconds, 0 for no timeout
      * @return the prepared statement
      * @throws SQLException in case of an error
+     * @throws IllegalArgumentException if connection is null
      */
     public PreparedStatement prepare(Connection connection, int queryTimeoutSeconds) throws SQLException {
+        checkNotNull("connection", connection);
         PreparedStatement preparedStatement = connection.prepareStatement(getSql());
         try {
             if (queryTimeoutSeconds > 0) {
@@ -114,8 +122,26 @@ public final class SqlStatement {
             bind(preparedStatement);
             return preparedStatement;
         } catch (SQLException | RuntimeException e) {
-            preparedStatement.close();
+            try {
+                preparedStatement.close();
+            } catch (SQLException closeException) {
+                e.addSuppressed(closeException);
+            }
             throw e;
+        }
+    }
+
+
+    /**
+     * Reject a null parameter.
+     *
+     * @param name the name of the parameter
+     * @param value the value
+     * @throws IllegalArgumentException if the value is null
+     */
+    private static void checkNotNull(String name, Object value) {
+        if (value == null) {
+            throw new IllegalArgumentException(name + " must not be null");
         }
     }
 

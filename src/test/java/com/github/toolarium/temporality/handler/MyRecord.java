@@ -16,7 +16,7 @@ import java.util.Objects;
  *
  * @author patrick
  */
-@TemporalityTable(value = "my_record", lockTable = "my_record_key")
+@TemporalityTable("my_record")
 public class MyRecord implements ITemporalityRecord<MyRecord, Long, String>, Cloneable {
     private Long primaryKey;
     private String key;
@@ -164,7 +164,7 @@ public class MyRecord implements ITemporalityRecord<MyRecord, Long, String>, Clo
 
 
     /**
-     * @see jptools.pattern.vo.AbstractValueObject#clone()
+     * @see java.lang.Object#clone()
      */
     @Override
     public MyRecord clone() {
@@ -186,7 +186,7 @@ public class MyRecord implements ITemporalityRecord<MyRecord, Long, String>, Clo
 
 
     /**
-     * @see jptools.pattern.vo.AbstractValueObject#toString()
+     * @see java.lang.Object#toString()
      */
     @Override
     public String toString() {
